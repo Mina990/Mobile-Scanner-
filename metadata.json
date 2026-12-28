@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "ClearScan",
+  "description": "Standalone offline Android document scanner, ISO/IEC 7810 ID-1 card studio, image enhancer, local PDF toolkit, and annotation workspace.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

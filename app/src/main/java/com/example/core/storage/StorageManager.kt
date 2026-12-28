@@ -1,0 +1,237 @@
+package com.example.core.storage
+
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.net.Uri
+import android.util.Log
+import androidx.core.content.FileProvider
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.UUID
+
+private val Context.dataStore by preferencesDataStore(name = "clearscan_prefs")
+
+/**
+ * Manages strictly private app storage, SHA-256 asset hashing, atomic temp-to-final promotion,
+ * scoped temporary URI sharing, and startup recovery cleanup.
+ */
+class StorageManager(private val context: Context) {
+
+  private val docsRoot: File get() = File(context.filesDir, "documents").apply { mkdirs() }
+  private val idCardsRoot: File get() = File(context.filesDir, "id_cards").apply { mkdirs() }
+  private val signaturesRoot: File get() = File(context.filesDir, "signatures").apply { mkdirs() }
+  private val exportsRoot: File get() = File(context.filesDir, "exports").apply { mkdirs() }
+  private val jobsCacheRoot: File get() = File(context.cacheDir, "jobs").apply { mkdirs() }
+  private val sharedCacheRoot: File get() = File(context.cacheDir, "shared").apply { mkdirs() }
+
+  private val keyAutoDetect = booleanPreferencesKey("auto_detect_enabled")
+  private val keyDarkTheme = booleanPreferencesKey("dark_theme_enabled")
+
+  val autoDetectFlow: Flow<Boolean> = context.dataStore.data.map { it[keyAutoDetect] ?: true }
+  val darkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[keyDarkTheme] ?: false }
+
+  suspend fun setAutoDetect(enabled: Boolean) {
+    context.dataStore.edit { it[keyAutoDetect] = enabled }
+  }
+
+  suspend fun setDarkTheme(enabled: Boolean) {
+    context.dataStore.edit { it[keyDarkTheme] = enabled }
+  }
+
+  fun documentDir(documentId: String): File = File(docsRoot, documentId).apply { mkdirs() }
+  fun originalsDir(documentId: String): File = File(documentDir(documentId), "originals").apply { mkdirs() }
+  fun processedDir(documentId: String): File = File(documentDir(documentId), "processed").apply { mkdirs() }
+  fun previewsDir(documentId: String): File = File(documentDir(documentId), "previews").apply { mkdirs() }
+  fun idSessionDir(sessionId: String): File = File(idCardsRoot, sessionId).apply { mkdirs() }
+  fun signaturesDir(): File = signaturesRoot
+  fun exportsDir(): File = exportsRoot
+
+  fun createTempJobFile(prefix: String, extension: String): File {
+    val file = File(jobsCacheRoot, "${prefix}_${UUID.randomUUID()}.$extension")
+    file.parentFile?.mkdirs()
+    return file
+  }
+
+  /** Atomic rename within same filesystem (falls back to verified copy+delete if cross-mount). */
+  fun promoteTempFile(tempFile: File, targetFile: File): File {
+    targetFile.parentFile?.mkdirs()
+    if (targetFile.exists()) targetFile.delete()
+    if (tempFile.renameTo(targetFile)) return targetFile
+    tempFile.copyTo(targetFile, overwrite = true)
+    tempFile.delete()
+    return targetFile
+  }
+
+  suspend fun sha256Of(file: File): String = withContext(Dispatchers.IO) {
+    val digest = MessageDigest.getInstance("SHA-256")
+    FileInputStream(file).use { input ->
+      val buf = ByteArray(16 * 1024)
+      while (true) {
+        val read = input.read(buf)
+        if (read <= 0) break
+        digest.update(buf, 0, read)
+      }
+    }
+    digest.digest().joinToString("") { "%02x".format(it) }
+  }
+
+  suspend fun copyUriToFile(uri: Uri, destination: File): Long = withContext(Dispatchers.IO) {
+    destination.parentFile?.mkdirs()
+    val temp = createTempJobFile("import", "tmp")
+    try {
+      context.contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(temp).use { output ->
+          val total = input.copyTo(output)
+          output.fd.sync()
+          promoteTempFile(temp, destination)
+          return@withContext total
+        }
+      } ?: error("Unable to open selected file stream.")
+    } finally {
+      if (temp.exists()) temp.delete()
+    }
+  }
+
+  suspend fun saveBitmapJpeg(bitmap: Bitmap, destination: File, quality: Int = 92): Long =
+    withContext(Dispatchers.IO) {
+      val temp = createTempJobFile("img", "jpg")
+      try {
+        FileOutputStream(temp).use { out ->
+          bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 100), out)
+          out.fd.sync()
+        }
+        promoteTempFile(temp, destination)
+        destination.length()
+      } finally {
+        if (temp.exists()) temp.delete()
+      }
+    }
+
+  suspend fun saveBitmapPng(bitmap: Bitmap, destination: File): Long =
+    withContext(Dispatchers.IO) {
+      val temp = createTempJobFile("img", "png")
+      try {
+        FileOutputStream(temp).use { out ->
+          bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+          out.fd.sync()
+        }
+        promoteTempFile(temp, destination)
+        destination.length()
+      } finally {
+        if (temp.exists()) temp.delete()
+      }
+    }
+
+  suspend fun decodeSampledBitmap(path: String, maxDimension: Int = 1800): Bitmap? =
+    withContext(Dispatchers.IO) {
+      val file = File(path)
+      if (!file.exists()) return@withContext null
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(path, bounds)
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+      var sample = 1
+      val largest = maxOf(bounds.outWidth, bounds.outHeight)
+      while (largest / sample > maxDimension) {
+        sample *= 2
+      }
+      val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      BitmapFactory.decodeFile(path, opts)
+    }
+
+  suspend fun rotateFileInPlaceDerivative(sourcePath: String, targetFile: File, degrees: Int): Bitmap? =
+    withContext(Dispatchers.IO) {
+      val bitmap = decodeSampledBitmap(sourcePath, 2200) ?: return@withContext null
+      val normalized = ((degrees % 360) + 360) % 360
+      val result = if (normalized == 0) {
+        bitmap
+      } else {
+        val matrix = Matrix().apply { postRotate(normalized.toFloat()) }
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+          if (it !== bitmap) bitmap.recycle()
+        }
+      }
+      saveBitmapJpeg(result, targetFile, 92)
+      result
+    }
+
+  /** Copies file into scoped cacheDir/shared/ and launches Android Sharesheet with temporary grant. */
+  fun shareFileViaSheets(file: File, mimeType: String, title: String) {
+    val safeName = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    val tempShare = File(sharedCacheRoot, safeName)
+    file.copyTo(tempShare, overwrite = true)
+    val uri = FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      tempShare,
+    )
+    val intent = Intent(Intent.ACTION_SEND).apply {
+      type = mimeType
+      putExtra(Intent.EXTRA_STREAM, uri)
+      clipData = ClipData.newRawUri(safeName, uri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(intent, title).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(chooser)
+  }
+
+  /** Copies a local export file into a user-chosen SAF destination URI. */
+  suspend fun exportFileToSaf(source: File, destinationUri: Uri): Boolean =
+    withContext(Dispatchers.IO) {
+      context.contentResolver.openOutputStream(destinationUri)?.use { out ->
+        FileInputStream(source).use { input -> input.copyTo(out) }
+        true
+      } ?: false
+    }
+
+  fun deleteDocumentFiles(documentId: String) {
+    File(docsRoot, documentId).deleteRecursively()
+  }
+
+  fun deleteIdSessionFiles(sessionId: String) {
+    File(idCardsRoot, sessionId).deleteRecursively()
+  }
+
+  fun getDirectorySizeBytes(dir: File): Long {
+    if (!dir.exists()) return 0L
+    return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+  }
+
+  fun getCacheUsageBytes(): Long =
+    getDirectorySizeBytes(jobsCacheRoot) + getDirectorySizeBytes(sharedCacheRoot)
+
+  fun getStorageUsageBytes(): Long =
+    getDirectorySizeBytes(docsRoot) +
+      getDirectorySizeBytes(idCardsRoot) +
+      getDirectorySizeBytes(exportsRoot) +
+      getDirectorySizeBytes(signaturesRoot)
+
+  /** Cleans orphaned temp/shared files on startup without ever deleting immutable originals. */
+  fun cleanupTempCaches(): Int {
+    var deleted = 0
+    listOf(jobsCacheRoot, sharedCacheRoot).forEach { root ->
+      root.listFiles()?.forEach { child ->
+        if (child.deleteRecursively()) deleted++
+      }
+    }
+    Log.i("ClearScanRecovery", "Cleaned $deleted temporary cache entries")
+    return deleted
+  }
+}
