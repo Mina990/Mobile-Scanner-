@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="paper_bg">#F6F4EF</color>
-    <color name="slate_teal">#0D4F4F</color>
+    <color name="paper_bg">#0E141C</color>
+    <color name="slate_teal">#FF7A14</color>
 </resources>

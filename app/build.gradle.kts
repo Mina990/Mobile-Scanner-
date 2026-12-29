@@ -89,6 +89,9 @@ dependencies {
   implementation(libs.androidx.room.runtime)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.opencv)
+  implementation(libs.pdfbox.android)
+  implementation(libs.zxing.core)
 
   // Removed per approved OI-07 offline-first decision (zero cloud, network, AI, or tracking deps):
   // firebase-bom, firebase-ai, firebase-appcheck-*, firebase-firestore, firebase-auth,

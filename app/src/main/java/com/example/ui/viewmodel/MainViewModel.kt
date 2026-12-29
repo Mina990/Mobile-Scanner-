@@ -270,15 +270,15 @@ class MainViewModel(
     pageId: String,
     filter: FilterType,
     profile: EnhanceProfile,
+    paperColor: Float = 0.55f,
   ): Triple<Bitmap, Bitmap, QualityMetrics>? = withContext(Dispatchers.Default) {
     val page = repository.getPage(pageId) ?: return@withContext null
-    val basePath = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
-    val base = repository.storage.decodeSampledBitmap(basePath, 1100) ?: return@withContext null
-    val cropBase = if (page.cropJson != null && page.processedPath == null) {
+    val orig = repository.storage.decodeSampledBitmap(page.originalPath, 1100) ?: return@withContext null
+    val cropBase = if (page.cropJson != null) {
       val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentQuad.FULL
-      DocumentEdgeDetector.rectifyPerspective(base, quad).also { if (it !== base) base.recycle() }
-    } else base
-    val result = ImageEnhancer.applyFilter(cropBase, filter, profile)
+      DocumentEdgeDetector.rectifyPerspective(orig, quad).also { if (it !== orig) orig.recycle() }
+    } else orig
+    val result = ImageEnhancer.applyFilter(cropBase, filter, profile, paperColor)
     Triple(cropBase, result.bitmap, result.quality)
   }
 
@@ -286,28 +286,32 @@ class MainViewModel(
     pageId: String,
     filter: FilterType,
     profile: EnhanceProfile,
+    paperColor: Float = 0.55f,
+    applyToAll: Boolean = false,
     onDone: () -> Unit,
   ) {
     viewModelScope.launch {
-      val ok = runBusy("Applying ${filter.displayName} filter…") {
-        val page = repository.getPage(pageId) ?: error("Page not found")
-        val orig = repository.storage.decodeSampledBitmap(page.originalPath, 2000)
-          ?: error("Original image missing")
-        val quad = JsonCodec.decodeQuad(page.cropJson)
-        val base = withContext(Dispatchers.Default) {
-          if (quad != null) DocumentEdgeDetector.rectifyPerspective(orig, quad) else orig
+      val ok = runBusy(if (applyToAll) "Applying to all pages…" else "Applying ${filter.displayName}…") {
+        val anchor = repository.getPage(pageId) ?: error("Page not found")
+        val targets = if (applyToAll) repository.getPages(anchor.documentId) else listOf(anchor)
+        for (page in targets) {
+          val orig = repository.storage.decodeSampledBitmap(page.originalPath, 2000) ?: continue
+          val quad = JsonCodec.decodeQuad(page.cropJson)
+          val base = withContext(Dispatchers.Default) {
+            if (quad != null) DocumentEdgeDetector.rectifyPerspective(orig, quad) else orig
+          }
+          if (base !== orig) orig.recycle()
+          val enhanced = withContext(Dispatchers.Default) {
+            ImageEnhancer.applyFilter(base, filter, profile, paperColor)
+          }
+          if (enhanced.bitmap !== base) base.recycle()
+          repository.saveProcessedPage(page.id, enhanced.bitmap, filter, profile)
+          enhanced.bitmap.recycle()
         }
-        if (base !== orig) orig.recycle()
-        val enhanced = withContext(Dispatchers.Default) {
-          ImageEnhancer.applyFilter(base, filter, profile)
-        }
-        if (enhanced.bitmap !== base) base.recycle()
-        repository.saveProcessedPage(pageId, enhanced.bitmap, filter, profile)
-        enhanced.bitmap.recycle()
         true
       }
       if (ok == true) {
-        emit("Saved with ${filter.displayName} (original preserved)")
+        emit(if (applyToAll) "Applied ${filter.displayName} to all pages" else "Saved with ${filter.displayName}")
         onDone()
       }
     }
@@ -502,31 +506,44 @@ class MainViewModel(
     context: Context,
     documentId: String,
     options: PrecisionPdfWriter.PdfExportOptions = PrecisionPdfWriter.PdfExportOptions(),
+    password: String? = null,
     share: Boolean = false,
+    shareToWhatsApp: Boolean = false,
     print: Boolean = false,
   ) {
     viewModelScope.launch {
-      val outFile = runBusy("Building PDF…") {
+      val outFile = runBusy(if (!password.isNullOrBlank()) "Encrypting PDF (AES-256)…" else "Building PDF…") {
         val doc = repository.getDocument(documentId) ?: error("Document not found")
-        val out = File(repository.storage.exportsDir(), "${safeFileBase(doc.title)}.pdf")
-        if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists() && !options.addPageNumbers && options.watermarkText.isNullOrBlank()) {
-          File(doc.originalPdfPath).copyTo(out, overwrite = true)
-        } else if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists()) {
-          val count = PdfToolkit.validatePdfReadable(File(doc.originalPdfPath))
-          val imgs = mutableListOf<PrecisionPdfWriter.PageImage>()
-          for (i in 0 until count) {
-            val bmp = PdfToolkit.renderPdfPage(File(doc.originalPdfPath), i, 1700) ?: continue
-            imgs.add(PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT))
+        val rawOut = repository.storage.createTempJobFile("pdf_raw", "pdf")
+        val finalName = "${safeFileBase(doc.title)}${if (!password.isNullOrBlank()) "_locked" else ""}.pdf"
+        val out = File(repository.storage.exportsDir(), finalName)
+
+        if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists()) {
+          val src = File(doc.originalPdfPath)
+          if (options.addPageNumbers || !options.watermarkText.isNullOrBlank() || !options.headerText.isNullOrBlank() || !options.footerText.isNullOrBlank()) {
+            // Real structural decoration via PdfBox-Android (no rasterization!)
+            PdfToolkit.decoratePdfStructural(
+              source = src,
+              outputFile = rawOut,
+              watermarkText = options.watermarkText,
+              headerText = options.headerText,
+              footerText = options.footerText,
+              addPageNumbers = options.addPageNumbers,
+            )
+          } else {
+            src.copyTo(rawOut, overwrite = true)
           }
-          if (imgs.isEmpty()) error("Unable to render PDF pages")
-          withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(out, imgs, options) }
-          imgs.forEach { it.bitmap.recycle() }
         } else {
           val pages = repository.getPages(documentId)
           if (pages.isEmpty()) error("Document has no pages")
+          val maxDim = when {
+            options.jpegQuality >= 88 -> 1900
+            options.jpegQuality >= 70 -> 1300
+            else -> 950
+          }
           val imgs = pages.mapNotNull { p ->
             val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
-            val bmp = repository.storage.decodeSampledBitmap(path, 1800) ?: return@mapNotNull null
+            val bmp = repository.storage.decodeSampledBitmap(path, maxDim) ?: return@mapNotNull null
             val rotated = if (p.rotationDegrees != 0) {
               val m = android.graphics.Matrix().apply { postRotate(p.rotationDegrees.toFloat()) }
               Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also { if (it !== bmp) bmp.recycle() }
@@ -536,19 +553,71 @@ class MainViewModel(
             val hPt = if (options.pageSize == PdfPageSize.ORIGINAL) rotated.height * 72.0 / 200.0 else options.pageSize.heightMm * IdCardSpec.MM_TO_PT
             PrecisionPdfWriter.PageImage(rotated, wPt, hPt, lines)
           }
-          withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(out, imgs, options) }
+          withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(rawOut, imgs, options) }
           imgs.forEach { it.bitmap.recycle() }
         }
-        if (PdfToolkit.validatePdfReadable(out) <= 0) error("PDF verification failed")
-        repository.recordExportJob(doc.id, "EXPORT_PDF", "SUCCEEDED", out.absolutePath)
+
+        if (!password.isNullOrBlank()) {
+          // Real AES-256 encryption via PdfBox-Android StandardProtectionPolicy
+          PdfToolkit.encryptPdfAes256(rawOut, out, userPassword = password, ownerPassword = password)
+          rawOut.delete()
+        } else {
+          repository.storage.promoteTempFile(rawOut, out)
+        }
+
+        if (PdfToolkit.validatePdfReadable(out) <= 0 && password.isNullOrBlank()) {
+          error("PDF verification failed")
+        }
+        repository.recordExportJob(doc.id, if (!password.isNullOrBlank()) "LOCK_PDF_AES256" else "EXPORT_PDF", "SUCCEEDED", out.absolutePath)
         out
       }
       if (outFile != null) {
         when {
           print -> PrintHelper.printPdf(context, outFile, outFile.nameWithoutExtension)
+          shareToWhatsApp -> repository.storage.shareFileToWhatsApp(outFile, "application/pdf", "Share via WhatsApp")
           share -> repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share PDF")
           else -> emit("Saved ${outFile.name}")
         }
+      }
+    }
+  }
+
+  fun shareDocumentToWhatsApp(documentId: String, jpegQuality: Int = 72) {
+    exportDocumentPdf(
+      context = getApplication(),
+      documentId = documentId,
+      options = PrecisionPdfWriter.PdfExportOptions(jpegQuality = jpegQuality),
+      shareToWhatsApp = true,
+    )
+  }
+
+  fun splitDocumentPdf(documentId: String, pageRangeStart1Based: Int, pageRangeEnd1Based: Int) {
+    viewModelScope.launch {
+      val outFile = runBusy("Splitting PDF structurally…") {
+        val doc = repository.getDocument(documentId) ?: error("Document not found")
+        val src = if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists()) {
+          File(doc.originalPdfPath)
+        } else {
+          val temp = repository.storage.createTempJobFile("split_src", "pdf")
+          val pages = repository.getPages(documentId)
+          val imgs = pages.mapNotNull { p ->
+            val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
+            val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@mapNotNull null
+            PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT)
+          }
+          PrecisionPdfWriter.writeImagesPdf(temp, imgs)
+          imgs.forEach { it.bitmap.recycle() }
+          temp
+        }
+        val indices = ((pageRangeStart1Based - 1).coerceAtLeast(0) until pageRangeEnd1Based).toList()
+        val out = File(repository.storage.exportsDir(), "${safeFileBase(doc.title)}_p${pageRangeStart1Based}-${pageRangeEnd1Based}.pdf")
+        PdfToolkit.splitPdfStructural(src, indices, out)
+        repository.recordExportJob(doc.id, "SPLIT_PDF", "SUCCEEDED", out.absolutePath)
+        out
+      }
+      if (outFile != null) {
+        emit("Split saved: ${outFile.name}")
+        repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share Split PDF")
       }
     }
   }
@@ -559,31 +628,37 @@ class MainViewModel(
       return
     }
     viewModelScope.launch {
-      val outFile = runBusy("Merging ${docIds.size} documents…") {
-        val allPages = mutableListOf<PrecisionPdfWriter.PageImage>()
-        docIds.forEach { id ->
-          val doc = repository.getDocument(id) ?: return@forEach
-          if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists()) {
-            val count = PdfToolkit.validatePdfReadable(File(doc.originalPdfPath))
-            for (i in 0 until count) {
-              val bmp = PdfToolkit.renderPdfPage(File(doc.originalPdfPath), i, 1500) ?: continue
-              allPages.add(PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT))
-            }
-          } else {
-            repository.getPages(id).forEach { p ->
-              val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
-              val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@forEach
-              allPages.add(PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT))
+      val outFile = runBusy("Merging ${docIds.size} documents (PdfBox-Android)…") {
+        val tempPdfs = mutableListOf<File>()
+        try {
+          for (id in docIds) {
+            val doc = repository.getDocument(id) ?: continue
+            if (doc.originalPdfPath != null && File(doc.originalPdfPath).exists()) {
+              tempPdfs.add(File(doc.originalPdfPath))
+            } else {
+              val temp = repository.storage.createTempJobFile("merge_part", "pdf")
+              val imgs = repository.getPages(id).mapNotNull { p ->
+                val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
+                val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@mapNotNull null
+                PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT)
+              }
+              if (imgs.isNotEmpty()) {
+                withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(temp, imgs) }
+                imgs.forEach { it.bitmap.recycle() }
+                tempPdfs.add(temp)
+              }
             }
           }
+          if (tempPdfs.size < 2) error("Need at least 2 non-empty documents to merge")
+          val out = File(repository.storage.exportsDir(), "ClearScan_Merged_${System.currentTimeMillis()}.pdf")
+          // Real structural merge via PdfBox-Android PDFMergerUtility (preserves original vectors/fonts!)
+          PdfToolkit.mergePdfsStructural(tempPdfs, out)
+          if (PdfToolkit.validatePdfReadable(out) <= 0) error("Merged PDF failed validation")
+          repository.recordExportJob(null, "MERGE_PDF_STRUCTURAL", "SUCCEEDED", out.absolutePath)
+          out
+        } finally {
+          tempPdfs.filter { it.name.startsWith("merge_part_") }.forEach { it.delete() }
         }
-        if (allPages.isEmpty()) error("No pages available to merge")
-        val out = File(repository.storage.exportsDir(), "ClearScan_Merged_${System.currentTimeMillis()}.pdf")
-        withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(out, allPages) }
-        allPages.forEach { it.bitmap.recycle() }
-        if (PdfToolkit.validatePdfReadable(out) <= 0) error("Merged PDF failed validation")
-        repository.recordExportJob(null, "MERGE_PDF", "SUCCEEDED", out.absolutePath)
-        out
       }
       if (outFile != null) {
         emit("Merged PDF created (${outFile.name})")

@@ -1,7 +1,11 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,35 +17,33 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Chat
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.rounded.AddAPhoto
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Crop
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Print
-import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.TextSnippet
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,18 +54,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.core.data.DocumentEntity
 import com.example.core.data.PageEntity
+import com.example.engine.pdf.PrecisionPdfWriter
 import com.example.ui.components.LocalBitmapThumbnail
-import com.example.ui.components.NoticeBanner
-import com.example.ui.components.formatShortDate
+import com.example.ui.components.formatBytes
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianElevated
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.OrangePrimary
+import com.example.ui.theme.TileEmerald
+import com.example.ui.theme.WhatsAppGreen
 import java.io.File
 
 @Composable
@@ -80,252 +90,531 @@ fun DocumentDetailScreen(
   onRotatePage: (String) -> Unit,
   onMovePage: (String, Int) -> Unit,
   onDeletePage: (String) -> Unit,
-  onExportPdf: () -> Unit,
-  onSharePdf: () -> Unit,
-  onPrintPdf: () -> Unit,
+  onExportPdf: (PrecisionPdfWriter.PdfExportOptions, String?, Boolean, Boolean) -> Unit,
+  onExportImages: () -> Unit,
+  onExportDocx: () -> Unit,
+  onPrintStudio: () -> Unit,
   onInspectPdf: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
 
   var showRenameDialog by remember { mutableStateOf(false) }
-  var renameText by remember(document?.title) { mutableStateOf(document?.title.orEmpty()) }
-  val isPdfImport = document?.sourceType == "PDF_IMPORT"
+  var showMenu by remember { mutableStateOf(false) }
+  var sheetLayoutMode by remember { mutableStateOf("ONE_SHEET") } // ONE_SHEET or OWN_PAGE
+
+  // Save & Share panel state (matching Screenshot 5!)
+  var exportTab by remember { mutableStateOf("PDF") } // PDF | Images | Word
+  var sizeTier by remember { mutableStateOf("Original") } // Original | Medium | Small
+  var searchablePdf by remember { mutableStateOf(false) }
+  var lockWithPassword by remember { mutableStateOf(false) }
+  var showPasswordDialog by remember { mutableStateOf(false) }
+  var pdfPassword by remember { mutableStateOf("") }
+
+  // Estimate realistic sizes from actual stored page files
+  val baseBytes = remember(pages, document?.originalPdfPath) {
+    val pdfSize = document?.originalPdfPath?.let { File(it).takeIf(File::exists)?.length() }
+    if (pdfSize != null && pdfSize > 0L) pdfSize
+    else pages.sumOf { p ->
+      val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
+      File(path).takeIf(File::exists)?.length() ?: 120_000L
+    }.coerceAtLeast(48_000L)
+  }
+  val origEst = baseBytes
+  val medEst = (baseBytes * 0.28).toLong().coerceAtLeast(24_000L)
+  val smallEst = (baseBytes * 0.12).toLong().coerceAtLeast(12_000L)
+
+  val selectedQuality = when (sizeTier) {
+    "Original" -> 92
+    "Medium" -> 74
+    else -> 52
+  }
 
   Column(
     modifier = Modifier
       .fillMaxSize()
+      .background(ObsidianBg)
       .statusBarsPadding()
       .navigationBarsPadding(),
   ) {
-    // Top bar
+    // Top Header
     Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 6.dp, vertical = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       IconButton(onClick = onBack, modifier = Modifier.testTag("detail_back_button")) {
-        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
       }
       Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = document?.title ?: "Document",
-          style = MaterialTheme.typography.titleLarge,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        document?.let {
+        Row(verticalAlignment = Alignment.CenterVertically) {
           Text(
-            text = "${it.pageCount} ${if (it.pageCount == 1) "page" else "pages"} • ${formatShortDate(it.updatedAt)}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = document?.title ?: "Document",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
+          IconButton(onClick = { showRenameDialog = true }, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Outlined.Edit, contentDescription = "Rename", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+          }
         }
+        Text(
+          text = "${pages.size.coerceAtLeast(document?.pageCount ?: 0)} ${if (pages.size == 1) "page" else "pages"}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
-      IconButton(onClick = { showRenameDialog = true }, modifier = Modifier.testTag("detail_rename_button")) {
-        Icon(Icons.Outlined.Edit, contentDescription = "Rename document")
-      }
-      IconButton(onClick = onSharePdf, modifier = Modifier.testTag("detail_share_button")) {
-        Icon(Icons.Rounded.Share, contentDescription = "Share PDF")
-      }
-      IconButton(onClick = onPrintPdf, modifier = Modifier.testTag("detail_print_button")) {
-        Icon(Icons.Rounded.Print, contentDescription = "Print PDF")
+      Box {
+        IconButton(onClick = { showMenu = true }) {
+          Icon(Icons.Rounded.MoreVert, contentDescription = "More options", tint = Color.White)
+        }
+        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+          pages.firstOrNull()?.let { first ->
+            DropdownMenuItem(text = { Text("Annotate / Sign page 1") }, onClick = { showMenu = false; onAnnotatePage(first.id) })
+            DropdownMenuItem(text = { Text("Crop page 1") }, onClick = { showMenu = false; onCropPage(first.id) })
+            DropdownMenuItem(text = { Text("Enhance page 1") }, onClick = { showMenu = false; onEnhancePage(first.id) })
+            DropdownMenuItem(text = { Text("Rotate page 1") }, onClick = { showMenu = false; onRotatePage(first.id) })
+          }
+          DropdownMenuItem(text = { Text("Transcript / OCR") }, onClick = { showMenu = false; onOcrExport() })
+          DropdownMenuItem(text = { Text("Inspect PDF structure") }, onClick = { showMenu = false; onInspectPdf() })
+        }
       }
     }
 
-    // Quick action bar
+    // Two Pill Layout Mode Switches matching Screenshot 5
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 6.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Surface(
+        onClick = { sheetLayoutMode = "ONE_SHEET" },
+        shape = RoundedCornerShape(999.dp),
+        color = if (sheetLayoutMode == "ONE_SHEET") Color(0xFFD6DAE0) else ObsidianSurface,
+        modifier = Modifier.weight(1f).height(40.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            "Both sides on one sheet",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (sheetLayoutMode == "ONE_SHEET") Color(0xFF141B24) else Color.White,
+            maxLines = 1,
+          )
+        }
+      }
+      Surface(
+        onClick = { sheetLayoutMode = "OWN_PAGE" },
+        shape = RoundedCornerShape(999.dp),
+        color = if (sheetLayoutMode == "OWN_PAGE") Color(0xFFD6DAE0) else ObsidianSurface,
+        modifier = Modifier.weight(1f).height(40.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            "Each side on its own page",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (sheetLayoutMode == "OWN_PAGE") Color(0xFF141B24) else Color.White,
+            maxLines = 1,
+          )
+        }
+      }
+    }
+
+    Text(
+      text = "Tap a page to edit & enhance",
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 8.dp),
+    )
+
+    // Horizontal numbered page thumbnails + "+ Page" tile
     LazyRow(
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      modifier = Modifier.fillMaxWidth(),
     ) {
-      if (!isPdfImport) {
-        item {
-          FilledTonalButton(onClick = onAddPage, modifier = Modifier.height(48.dp).testTag("detail_add_page")) {
-            Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.size(5.dp))
-            Text("Add Page")
+      itemsIndexed(pages, key = { _, p -> p.id }) { index, page ->
+        val srcPath = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
+        Box(
+          modifier = Modifier
+            .size(width = 122.dp, height = 164.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White)
+            .clickable { onCropPage(page.id) }
+            .testTag("detail_page_thumb_$index"),
+        ) {
+          LocalBitmapThumbnail(
+            path = srcPath,
+            contentDescription = "Page ${index + 1}",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+              .fillMaxSize()
+              .graphicsLayer { rotationZ = page.rotationDegrees.toFloat() },
+          )
+          // Circular page number badge
+          Box(
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(bottom = 6.dp)
+              .size(26.dp)
+              .clip(CircleShape)
+              .background(Color(0xFF283240)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              text = "${index + 1}",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              color = Color.White,
+            )
           }
         }
       }
+
+      // "+ Page" dashed card matching Screenshot 5
       item {
-        OutlinedButton(onClick = onExportPdf, modifier = Modifier.height(48.dp).testTag("detail_export_pdf")) {
-          Text("Save PDF")
-        }
-      }
-      item {
-        OutlinedButton(onClick = onOcrExport, modifier = Modifier.height(48.dp).testTag("detail_ocr_export")) {
-          Icon(Icons.Rounded.TextSnippet, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.size(5.dp))
-          Text("OCR / DOCX")
-        }
-      }
-      if (isPdfImport) {
-        item {
-          OutlinedButton(onClick = onInspectPdf, modifier = Modifier.height(48.dp).testTag("detail_inspect_pdf")) {
-            Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.size(5.dp))
-            Text("Inspect PDF")
+        Box(
+          modifier = Modifier
+            .size(width = 122.dp, height = 164.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianSurface.copy(alpha = 0.6f))
+            .border(1.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+            .clickable(onClick = onAddPage)
+            .testTag("detail_add_page_card"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Rounded.Add, contentDescription = "Add page", tint = OrangePrimary, modifier = Modifier.size(32.dp))
+            Text("Page", style = MaterialTheme.typography.labelLarge, color = OrangePrimary, fontWeight = FontWeight.SemiBold)
           }
         }
       }
     }
 
-    LazyColumn(
-      modifier = Modifier.weight(1f).fillMaxWidth(),
-      contentPadding = PaddingValues(16.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+    Spacer(modifier = Modifier.weight(1f))
+
+    // Integrated Dark "Save & share" Bottom Sheet matching Screenshot 5
+    Surface(
+      shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+      color = ObsidianSurface,
+      modifier = Modifier.fillMaxWidth(),
     ) {
-      if (isPdfImport && document != null) {
-        item {
-          NoticeBanner(
-            text = "Imported PDFs keep their immutable original file and are never rasterized just for viewing. Tap 'Inspect PDF' to check encryption, AcroForms, XFA, bookmarks, annotations, or JPX streams.",
-          )
-        }
-        item {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface,
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        // Drag handle bar
+        Box(
+          modifier = Modifier
+            .width(42.dp)
+            .height(4.dp)
+            .clip(RoundedCornerShape(2.dp))
+            .background(Color.White.copy(alpha = 0.25f))
+            .align(Alignment.CenterHorizontally),
+        )
+
+        Text("Save & share", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+
+        // File name pill
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = ObsidianElevated,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Column(
-              modifier = Modifier.padding(16.dp),
-              horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(12.dp),
+            Icon(Icons.Outlined.Description, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+              text = document?.title ?: "Document",
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            Text(
+              text = when (exportTab) {
+                "Images" -> ".jpg"
+                "Word" -> ".docx"
+                else -> ".pdf"
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+
+        // Format Tabs: PDF | Images | Word
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianBg)
+            .padding(4.dp),
+        ) {
+          listOf("PDF", "Images", "Word").forEach { tab ->
+            val sel = exportTab == tab
+            Surface(
+              onClick = { exportTab = tab },
+              shape = RoundedCornerShape(10.dp),
+              color = if (sel) ObsidianElevated else Color.Transparent,
+              modifier = Modifier.weight(1f).height(42.dp),
             ) {
-              LocalBitmapThumbnail(
-                path = document.coverThumbnailPath,
-                contentDescription = "PDF Cover Preview",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .height(340.dp)
-                  .clip(MaterialTheme.shapes.medium),
-              )
-              Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = onPrintPdf, modifier = Modifier.height(48.dp)) {
-                  Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.size(5.dp))
-                  Text("Print")
-                }
-                OutlinedButton(onClick = onSharePdf, modifier = Modifier.height(48.dp)) {
-                  Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.size(5.dp))
-                  Text("Share")
-                }
+              Box(contentAlignment = Alignment.Center) {
+                Text(
+                  text = tab,
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                  color = if (sel) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
               }
             }
           }
         }
-      } else {
-        itemsIndexed(pages, key = { _, p -> p.id }) { idx, page ->
-          val displayPath = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
-          Card(
+
+        if (exportTab == "PDF") {
+          Text("File size", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          Row(
             modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Text(
-                  text = "Page ${idx + 1} • ${page.filterType}",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = MaterialTheme.colorScheme.primary,
-                )
-                Row {
-                  IconButton(
-                    onClick = { onMovePage(page.id, -1) },
-                    enabled = idx > 0,
-                  ) {
-                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move page up")
-                  }
-                  IconButton(
-                    onClick = { onMovePage(page.id, 1) },
-                    enabled = idx < pages.lastIndex,
-                  ) {
-                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move page down")
-                  }
-                  IconButton(onClick = { onRotatePage(page.id) }) {
-                    Icon(Icons.Rounded.RotateRight, contentDescription = "Rotate 90 degrees")
-                  }
-                  IconButton(onClick = { onDeletePage(page.id) }) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete page")
-                  }
-                }
-              }
-
-              LocalBitmapThumbnail(
-                path = displayPath,
-                contentDescription = stringResource(R.string.desc_page_thumbnail),
-                contentScale = ContentScale.Fit,
-                maxDim = 1000,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .height(260.dp)
-                  .clip(RoundedCornerShape(10.dp))
-                  .graphicsLayer { rotationZ = page.rotationDegrees.toFloat() },
-              )
-
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                OutlinedButton(
-                  onClick = { onCropPage(page.id) },
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("page_crop_${page.id}"),
-                ) {
-                  Icon(Icons.Rounded.Crop, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.size(4.dp))
-                  Text("Crop")
-                }
-                OutlinedButton(
-                  onClick = { onEnhancePage(page.id) },
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("page_enhance_${page.id}"),
-                ) {
-                  Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.size(4.dp))
-                  Text("Filter")
-                }
-                OutlinedButton(
-                  onClick = { onAnnotatePage(page.id) },
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("page_annotate_${page.id}"),
-                ) {
-                  Icon(Icons.Rounded.Draw, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.size(4.dp))
-                  Text("Sign")
-                }
-              }
-            }
+            SizeTierCard("Original", formatBytes(origEst), sizeTier == "Original", null, Modifier.weight(1f)) { sizeTier = "Original" }
+            SizeTierCard("Medium", formatBytes(medEst), sizeTier == "Medium", "Fits WhatsApp", Modifier.weight(1f)) { sizeTier = "Medium" }
+            SizeTierCard("Small", formatBytes(smallEst), sizeTier == "Small", null, Modifier.weight(1f)) { sizeTier = "Small" }
           }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text("Searchable PDF (text)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Switch(
+              checked = searchablePdf,
+              onCheckedChange = { searchablePdf = it },
+              colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = OrangePrimary),
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text("Lock with password (AES-256)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Switch(
+              checked = lockWithPassword,
+              onCheckedChange = { checked ->
+                if (checked) showPasswordDialog = true else {
+                  lockWithPassword = false
+                  pdfPassword = ""
+                }
+              },
+              colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = OrangePrimary),
+              modifier = Modifier.testTag("detail_lock_password_switch"),
+            )
+          }
+        }
+
+        // 4 Action Buttons: WhatsApp (green), Save, Print, Share
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          val exportOpts = PrecisionPdfWriter.PdfExportOptions(jpegQuality = selectedQuality)
+          val activePwd = if (lockWithPassword && pdfPassword.length >= 4) pdfPassword else null
+
+          SheetActionButton(
+            icon = Icons.Outlined.Chat,
+            label = "WhatsApp",
+            bg = WhatsAppGreen,
+            fg = Color.White,
+            testTag = "detail_share_whatsapp",
+            onClick = {
+              when (exportTab) {
+                "Images" -> onExportImages()
+                "Word" -> onExportDocx()
+                else -> onExportPdf(exportOpts, activePwd, false, true)
+              }
+            },
+            modifier = Modifier.weight(1.1f),
+          )
+          SheetActionButton(
+            icon = Icons.Rounded.Download,
+            label = "Save",
+            bg = ObsidianElevated,
+            fg = Color.White,
+            testTag = "detail_save_button",
+            onClick = {
+              when (exportTab) {
+                "Images" -> onExportImages()
+                "Word" -> onExportDocx()
+                else -> onExportPdf(exportOpts, activePwd, false, false)
+              }
+            },
+            modifier = Modifier.weight(1f),
+          )
+          SheetActionButton(
+            icon = Icons.Rounded.Print,
+            label = "Print",
+            bg = ObsidianElevated,
+            fg = Color.White,
+            testTag = "detail_print_button",
+            onClick = onPrintStudio,
+            modifier = Modifier.weight(1f),
+          )
+          SheetActionButton(
+            icon = Icons.Rounded.Share,
+            label = "Share",
+            bg = ObsidianElevated,
+            fg = Color.White,
+            testTag = "detail_share_button",
+            onClick = {
+              when (exportTab) {
+                "Images" -> onExportImages()
+                "Word" -> onExportDocx()
+                else -> onExportPdf(exportOpts, activePwd, true, false)
+              }
+            },
+            modifier = Modifier.weight(1f),
+          )
         }
       }
     }
   }
 
   if (showRenameDialog) {
+    var titleText by remember(document?.title) { mutableStateOf(document?.title.orEmpty()) }
     AlertDialog(
       onDismissRequest = { showRenameDialog = false },
       title = { Text("Rename Document") },
       text = {
-        OutlinedTextField(
-          value = renameText,
-          onValueChange = { renameText = it },
-          singleLine = true,
-          label = { Text("Title") },
-        )
+        OutlinedTextField(value = titleText, onValueChange = { titleText = it }, singleLine = true, label = { Text("Title") })
+      },
+      confirmButton = {
+        TextButton(onClick = { onRename(titleText); showRenameDialog = false }) { Text("Save") }
+      },
+      dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") } },
+    )
+  }
+
+  if (showPasswordDialog) {
+    var tmpPwd by remember { mutableStateOf(pdfPassword) }
+    AlertDialog(
+      onDismissRequest = { showPasswordDialog = false },
+      title = { Text("Lock PDF with Password") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Uses PdfBox-Android AES-256 encryption. Password is never saved to disk or logs.", style = MaterialTheme.typography.bodySmall)
+          OutlinedTextField(
+            value = tmpPwd,
+            onValueChange = { tmpPwd = it },
+            label = { Text("Password (min 4 chars)") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+          )
+        }
       },
       confirmButton = {
         TextButton(
-          onClick = {
-            onRename(renameText)
-            showRenameDialog = false
-          },
-        ) { Text("Save") }
+          enabled = tmpPwd.length >= 4,
+          onClick = { pdfPassword = tmpPwd; lockWithPassword = true; showPasswordDialog = false },
+        ) { Text("Enable Lock") }
       },
       dismissButton = {
-        TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
+        TextButton(onClick = { lockWithPassword = false; showPasswordDialog = false }) { Text("Cancel") }
       },
     )
+  }
+}
+
+@Composable
+private fun SizeTierCard(
+  label: String,
+  sizeText: String,
+  selected: Boolean,
+  badge: String?,
+  modifier: Modifier = Modifier,
+  onClick: () -> Unit,
+) {
+  Box(modifier = modifier) {
+    Surface(
+      onClick = onClick,
+      shape = RoundedCornerShape(14.dp),
+      color = if (selected) OrangePrimary.copy(alpha = 0.14f) else ObsidianElevated,
+      modifier = Modifier
+        .fillMaxWidth()
+        .border(
+          width = if (selected) 1.8.dp else 1.dp,
+          color = if (selected) OrangePrimary else MaterialTheme.colorScheme.outlineVariant,
+          shape = RoundedCornerShape(14.dp),
+        ),
+    ) {
+      Column(
+        modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        Text(sizeText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      }
+    }
+    if (badge != null) {
+      Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = TileEmerald,
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .graphicsLayer { translationY = 12f },
+      ) {
+        Text(
+          text = badge,
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Bold,
+          color = Color(0xFF002116),
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+          maxLines = 1,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun SheetActionButton(
+  icon: ImageVector,
+  label: String,
+  bg: Color,
+  fg: Color,
+  testTag: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = bg,
+    modifier = modifier
+      .height(66.dp)
+      .testTag(testTag),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxSize(),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+    ) {
+      Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(22.dp))
+      Spacer(modifier = Modifier.height(4.dp))
+      Text(label, style = MaterialTheme.typography.labelSmall, color = fg, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
   }
 }

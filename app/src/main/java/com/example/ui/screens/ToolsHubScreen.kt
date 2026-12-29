@@ -1,35 +1,52 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallMerge
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.rounded.Approval
+import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.FindInPage
-import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.FormatListNumbered
+import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.TextSnippet
-import androidx.compose.material.icons.rounded.WaterDrop
+import androidx.compose.material.icons.rounded.Pageview
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Reorder
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -44,185 +61,201 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.core.data.DocumentEntity
 import com.example.core.model.PdfInspection
 import com.example.engine.pdf.PrecisionPdfWriter
 import com.example.ui.components.NoticeBanner
-import com.example.ui.components.OfflineStatusPill
 import com.example.ui.components.formatBytes
+import com.example.ui.theme.TileCoral
+import com.example.ui.theme.TileCoralBg
+import com.example.ui.theme.TilePurple
+import com.example.ui.theme.TilePurpleBg
 import java.util.Locale
+
+private data class ToolTileDef(
+  val id: String,
+  val label: String,
+  val icon: ImageVector,
+  val isPdf: Boolean,
+  val onClick: () -> Unit,
+)
 
 @Composable
 fun ToolsHubScreen(
   documents: List<DocumentEntity>,
   onInspectExternalPdf: () -> Unit,
   onMergeDocuments: (List<String>) -> Unit,
-  onExportPdfWithOptions: (String, PrecisionPdfWriter.PdfExportOptions) -> Unit,
+  onSplitDocument: (String, Int, Int) -> Unit,
+  onExportPdfWithOptions: (String, PrecisionPdfWriter.PdfExportOptions, String?) -> Unit,
   onExportPdfToImages: (String) -> Unit,
   onOpenOcrExport: (String) -> Unit,
-  onOpenPrivacyAudit: () -> Unit,
+  onOpenDocument: (String) -> Unit,
+  onOpenCropDoc: (String) -> Unit,
+  onOpenAnnotateDoc: (String) -> Unit,
+  onOpenPrintDoc: (String) -> Unit,
+  onOpenIdCard: () -> Unit,
+  onOpenQrReader: () -> Unit,
+  onImportImages: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  var searchQuery by remember { mutableStateOf("") }
   var showMergeDialog by remember { mutableStateOf(false) }
-  var showWatermarkDialog by remember { mutableStateOf(false) }
-  var showImagesPickDialog by remember { mutableStateOf(false) }
-  var showOcrPickDialog by remember { mutableStateOf(false) }
+  var showSplitDialog by remember { mutableStateOf(false) }
+  var showDecorateDialog by remember { mutableStateOf(false) }
+  var showPasswordDialog by remember { mutableStateOf(false) }
+  var docPickerTitle by remember { mutableStateOf<String?>(null) }
+  var docPickerAction by remember { mutableStateOf<(String) -> Unit>({}) }
+
+  fun pickDoc(title: String, action: (String) -> Unit) {
+    docPickerTitle = title
+    docPickerAction = action
+  }
+
+  val pdfTools = listOf(
+    ToolTileDef("merge", "Merge", Icons.AutoMirrored.Rounded.CallMerge, true) { showMergeDialog = true },
+    ToolTileDef("split", "Split", Icons.Rounded.ContentCut, true) { showSplitDialog = true },
+    ToolTileDef("compress", "Compress", Icons.Rounded.Compress, true) { showDecorateDialog = true },
+    ToolTileDef("reorder", "Reorder", Icons.Rounded.Reorder, true) { pickDoc("Reorder Pages") { onOpenDocument(it) } },
+    ToolTileDef("password", "Password", Icons.Rounded.Lock, true) { showPasswordDialog = true },
+    ToolTileDef("highlight", "Highlight & pen", Icons.Rounded.Draw, true) { pickDoc("Highlight & Draw") { onOpenAnnotateDoc(it) } },
+    ToolTileDef("crop", "Crop pages", Icons.Rounded.Crop, true) { pickDoc("Crop Pages") { onOpenCropDoc(it) } },
+    ToolTileDef("sign", "Sign", Icons.Rounded.Gesture, true) { pickDoc("Sign Document") { onOpenAnnotateDoc(it) } },
+    ToolTileDef("stamp", "Stamp", Icons.Rounded.Approval, true) { pickDoc("Stamp Document") { onOpenAnnotateDoc(it) } },
+    ToolTileDef("header", "Header & footer", Icons.Rounded.Subtitles, true) { showDecorateDialog = true },
+    ToolTileDef("numbers", "Page numbers", Icons.Rounded.FormatListNumbered, true) { showDecorateDialog = true },
+    ToolTileDef("inspect", "Inspect PDF", Icons.Rounded.Pageview, true) { onInspectExternalPdf() },
+  )
+
+  val imageTextTools = listOf(
+    ToolTileDef("img2pdf", "Images → PDF", Icons.Outlined.PhotoLibrary, false) { onImportImages() },
+    ToolTileDef("pdf2img", "PDF → Images", Icons.Outlined.Image, false) { pickDoc("PDF → Images") { onExportPdfToImages(it) } },
+    ToolTileDef("ocr", "Image to text", Icons.Rounded.DocumentScanner, false) { pickDoc("Image to text") { onOpenOcrExport(it) } },
+    ToolTileDef("word", "PDF to Word", Icons.Outlined.Description, false) { pickDoc("Export DOCX") { onOpenOcrExport(it) } },
+    ToolTileDef("searchable", "Searchable PDF", Icons.Rounded.Pageview, false) { pickDoc("Searchable PDF") { onOpenOcrExport(it) } },
+    ToolTileDef("qr", "QR reader", Icons.Rounded.QrCodeScanner, false) { onOpenQrReader() },
+    ToolTileDef("idcard", "ID card", Icons.Rounded.Badge, false) { onOpenIdCard() },
+    ToolTileDef("print", "Print", Icons.Rounded.Print, false) { pickDoc("Print Document") { onOpenPrintDoc(it) } },
+  )
+
+  val filteredPdf = remember(searchQuery) {
+    if (searchQuery.isBlank()) pdfTools else pdfTools.filter { it.label.contains(searchQuery, ignoreCase = true) }
+  }
+  val filteredImg = remember(searchQuery) {
+    if (searchQuery.isBlank()) imageTextTools else imageTextTools.filter { it.label.contains(searchQuery, ignoreCase = true) }
+  }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
-    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
+    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp),
+    verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text("PDF & Export Tools", style = MaterialTheme.typography.headlineMedium)
-          Text(
-            "Local processing only • Zero cloud services",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+      Text(
+        text = "Tools",
+        style = MaterialTheme.typography.headlineMedium,
+        fontWeight = FontWeight.ExtraBold,
+      )
+    }
+
+    item {
+      OutlinedTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        placeholder = { Text("Search tools...") },
+        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+        trailingIcon = {
+          if (searchQuery.isNotEmpty()) {
+            IconButton(onClick = { searchQuery = "" }) {
+              Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+            }
+          }
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(16.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+          unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+          focusedContainerColor = MaterialTheme.colorScheme.surface,
+          unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = Modifier.fillMaxWidth().testTag("tools_search_input"),
+      )
+    }
+
+    if (filteredPdf.isNotEmpty()) {
+      item {
+        Text(
+          text = "PDF files",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+      items(filteredPdf.chunked(4)) { rowItems ->
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          rowItems.forEach { tool ->
+            ToolGridCard(tool = tool, modifier = Modifier.weight(1f))
+          }
+          repeat(4 - rowItems.size) { Spacer(modifier = Modifier.weight(1f)) }
         }
-        OfflineStatusPill()
       }
     }
 
-    item {
-      Text(
-        "PDF Toolkit",
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.primary,
-      )
-    }
-
-    item {
-      ToolRowCard(
-        icon = Icons.Rounded.FindInPage,
-        title = "Inspect External PDF",
-        subtitle = "Check encryption, AcroForms, XFA, bookmarks, annotations, JPX, and SHA-256",
-        testTag = "tool_inspect_pdf",
-        onClick = onInspectExternalPdf,
-      )
-    }
-    item {
-      ToolRowCard(
-        icon = Icons.AutoMirrored.Rounded.CallMerge,
-        title = "Merge Documents to PDF",
-        subtitle = "Combine 2 or more scanned documents or PDFs into a new A4 PDF",
-        testTag = "tool_merge_pdf",
-        onClick = { showMergeDialog = true },
-      )
-    }
-    item {
-      ToolRowCard(
-        icon = Icons.Rounded.WaterDrop,
-        title = "Watermark, Page Numbers & Compress",
-        subtitle = "Export a derived PDF with headers, footers, numbering, and JPEG quality control",
-        testTag = "tool_watermark_pdf",
-        onClick = { showWatermarkDialog = true },
-      )
-    }
-    item {
-      ToolRowCard(
-        icon = Icons.Rounded.Image,
-        title = "Export PDF Pages to Images",
-        subtitle = "Render each page sequentially via Android PdfRenderer to private storage",
-        testTag = "tool_pdf_to_images",
-        onClick = { showImagesPickDialog = true },
-      )
-    }
-
-    item {
-      NoticeBanner(
-        text = stringResource(R.string.pdf_crypto_gate_notice),
-        isWarning = true,
-      )
-    }
-
-    item {
-      Spacer(modifier = Modifier.height(4.dp))
-      Text(
-        "OCR & Document Export",
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.primary,
-      )
-    }
-
-    item {
-      ToolRowCard(
-        icon = Icons.Rounded.TextSnippet,
-        title = "Transcript & DOCX / Searchable PDF",
-        subtitle = "Proofread locally and export TXT, ECMA-376 OOXML DOCX, or invisible-text PDF",
-        testTag = "tool_ocr_export",
-        onClick = { showOcrPickDialog = true },
-      )
-    }
-
-    item {
-      Spacer(modifier = Modifier.height(4.dp))
-      Text(
-        "Privacy & Security",
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.primary,
-      )
-    }
-
-    item {
-      ToolRowCard(
-        icon = Icons.Rounded.Security,
-        title = "Privacy & Audit Center",
-        subtitle = "Inspect offline permissions, backup exclusions, cache usage, and export log",
-        testTag = "tool_privacy_audit",
-        onClick = onOpenPrivacyAudit,
-      )
+    if (filteredImg.isNotEmpty()) {
+      item {
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+          text = "Images & text",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+      items(filteredImg.chunked(4)) { rowItems ->
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          rowItems.forEach { tool ->
+            ToolGridCard(tool = tool, modifier = Modifier.weight(1f))
+          }
+          repeat(4 - rowItems.size) { Spacer(modifier = Modifier.weight(1f)) }
+        }
+      }
     }
   }
 
+  // Merge Dialog (Real PdfBox-Android structural merge!)
   if (showMergeDialog) {
     val selectedIds = remember { mutableStateListOf<String>() }
     AlertDialog(
       onDismissRequest = { showMergeDialog = false },
-      title = { Text("Merge Documents") },
+      title = { Text("Merge PDFs (PdfBox-Android)") },
       text = {
-        if (documents.isEmpty()) {
-          Text("Scan or import documents first.")
-        } else {
-          LazyColumn(modifier = Modifier.height(260.dp)) {
-            items(documents, key = { it.id }) { doc ->
-              val checked = doc.id in selectedIds
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clickable {
-                    if (checked) selectedIds.remove(doc.id) else selectedIds.add(doc.id)
-                  }
-                  .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Checkbox(
-                  checked = checked,
-                  onCheckedChange = {
-                    if (it) selectedIds.add(doc.id) else selectedIds.remove(doc.id)
-                  },
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(doc.title, style = MaterialTheme.typography.bodyMedium)
-                  Text(
-                    "${doc.pageCount} page(s)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
+        if (documents.isEmpty()) Text("Scan or import documents first.")
+        else LazyColumn(modifier = Modifier.height(260.dp)) {
+          items(documents, key = { it.id }) { doc ->
+            val checked = doc.id in selectedIds
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable { if (checked) selectedIds.remove(doc.id) else selectedIds.add(doc.id) }
+                .padding(vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Checkbox(checked = checked, onCheckedChange = { if (it) selectedIds.add(doc.id) else selectedIds.remove(doc.id) })
+              Column(modifier = Modifier.weight(1f)) {
+                Text(doc.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                Text("${doc.pageCount} page(s)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
               }
             }
           }
@@ -230,78 +263,82 @@ fun ToolsHubScreen(
       },
       confirmButton = {
         TextButton(
-          onClick = {
-            onMergeDocuments(selectedIds.toList())
-            showMergeDialog = false
-          },
+          onClick = { onMergeDocuments(selectedIds.toList()); showMergeDialog = false },
           enabled = selectedIds.size >= 2,
           modifier = Modifier.testTag("tool_merge_confirm"),
-        ) {
-          Text("Merge (${selectedIds.size})")
-        }
+        ) { Text("Merge (${selectedIds.size})") }
       },
       dismissButton = { TextButton(onClick = { showMergeDialog = false }) { Text("Cancel") } },
     )
   }
 
-  if (showWatermarkDialog) {
-    var selectedDocId by remember { mutableStateOf(documents.firstOrNull()?.id.orEmpty()) }
-    var watermark by remember { mutableStateOf("CONFIDENTIAL") }
-    var header by remember { mutableStateOf("") }
-    var footer by remember { mutableStateOf("") }
-    var addNumbers by remember { mutableStateOf(true) }
-    var jpegQ by remember { mutableFloatStateOf(88f) }
-
+  // Split Dialog (Real PdfBox-Android structural split!)
+  if (showSplitDialog) {
+    var selectedDoc by remember { mutableStateOf(documents.firstOrNull()) }
+    var startPage by remember { mutableStateOf("1") }
+    var endPage by remember { mutableStateOf(documents.firstOrNull()?.pageCount?.toString() ?: "1") }
     AlertDialog(
-      onDismissRequest = { showWatermarkDialog = false },
-      title = { Text("Custom PDF Export") },
+      onDismissRequest = { showSplitDialog = false },
+      title = { Text("Split PDF Pages") },
       text = {
-        if (documents.isEmpty()) {
-          Text("No documents available yet.")
-        } else {
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-              "Target: ${documents.firstOrNull { it.id == selectedDocId }?.title ?: "None"}",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
-            OutlinedTextField(
-              value = watermark,
-              onValueChange = { watermark = it },
-              label = { Text("Watermark text (optional)") },
-              singleLine = true,
-            )
-            OutlinedTextField(
-              value = header,
-              onValueChange = { header = it },
-              label = { Text("Header text (optional)") },
-              singleLine = true,
-            )
-            OutlinedTextField(
-              value = footer,
-              onValueChange = { footer = it },
-              label = { Text("Footer text (optional)") },
-              singleLine = true,
-            )
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text("Page numbers (Page X of Y)", style = MaterialTheme.typography.bodySmall)
-              Switch(checked = addNumbers, onCheckedChange = { addNumbers = it })
-            }
-            Text("JPEG Quality: ${jpegQ.toInt()}%", style = MaterialTheme.typography.labelSmall)
-            Slider(value = jpegQ, onValueChange = { jpegQ = it }, valueRange = 50f..98f)
+        if (documents.isEmpty()) Text("No documents available.")
+        else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Target: ${selectedDoc?.title ?: "None"} (${selectedDoc?.pageCount ?: 0} p)", style = MaterialTheme.typography.labelMedium)
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = startPage, onValueChange = { startPage = it }, label = { Text("From") }, modifier = Modifier.weight(1f), singleLine = true)
+            OutlinedTextField(value = endPage, onValueChange = { endPage = it }, label = { Text("To") }, modifier = Modifier.weight(1f), singleLine = true)
           }
         }
       },
       confirmButton = {
         TextButton(
+          enabled = selectedDoc != null,
           onClick = {
-            if (selectedDocId.isNotBlank()) {
+            val doc = selectedDoc ?: return@TextButton
+            val s = startPage.toIntOrNull()?.coerceIn(1, doc.pageCount.coerceAtLeast(1)) ?: 1
+            val e = endPage.toIntOrNull()?.coerceIn(s, doc.pageCount.coerceAtLeast(1)) ?: s
+            onSplitDocument(doc.id, s, e)
+            showSplitDialog = false
+          },
+        ) { Text("Split") }
+      },
+      dismissButton = { TextButton(onClick = { showSplitDialog = false }) { Text("Cancel") } },
+    )
+  }
+
+  // Header/Footer/Page Numbers/Watermark/Compress Dialog
+  if (showDecorateDialog) {
+    val doc = documents.firstOrNull()
+    var watermark by remember { mutableStateOf("") }
+    var header by remember { mutableStateOf("") }
+    var footer by remember { mutableStateOf("") }
+    var addNumbers by remember { mutableStateOf(true) }
+    var jpegQ by remember { mutableFloatStateOf(80f) }
+    AlertDialog(
+      onDismissRequest = { showDecorateDialog = false },
+      title = { Text("PDF Options & Compression") },
+      text = {
+        if (doc == null) Text("No documents available yet.")
+        else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Target: ${doc.title}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+          OutlinedTextField(value = watermark, onValueChange = { watermark = it }, label = { Text("Watermark (optional)") }, singleLine = true)
+          OutlinedTextField(value = header, onValueChange = { header = it }, label = { Text("Header (optional)") }, singleLine = true)
+          OutlinedTextField(value = footer, onValueChange = { footer = it }, label = { Text("Footer (optional)") }, singleLine = true)
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Page numbers (X of Y)", style = MaterialTheme.typography.bodySmall)
+            Switch(checked = addNumbers, onCheckedChange = { addNumbers = it })
+          }
+          Text("Quality: ${jpegQ.toInt()}%", style = MaterialTheme.typography.labelSmall)
+          Slider(value = jpegQ, onValueChange = { jpegQ = it }, valueRange = 45f..96f)
+        }
+      },
+      confirmButton = {
+        TextButton(
+          enabled = doc != null,
+          onClick = {
+            if (doc != null) {
               onExportPdfWithOptions(
-                selectedDocId,
+                doc.id,
                 PrecisionPdfWriter.PdfExportOptions(
                   addPageNumbers = addNumbers,
                   watermarkText = watermark.trim().takeIf { it.isNotEmpty() },
@@ -309,135 +346,122 @@ fun ToolsHubScreen(
                   footerText = footer.trim().takeIf { it.isNotEmpty() },
                   jpegQuality = jpegQ.toInt(),
                 ),
+                null,
               )
             }
-            showWatermarkDialog = false
+            showDecorateDialog = false
           },
-          enabled = documents.isNotEmpty(),
-          modifier = Modifier.testTag("tool_watermark_export_confirm"),
-        ) { Text("Export PDF") }
+        ) { Text("Export") }
       },
-      dismissButton = { TextButton(onClick = { showWatermarkDialog = false }) { Text("Cancel") } },
+      dismissButton = { TextButton(onClick = { showDecorateDialog = false }) { Text("Cancel") } },
     )
   }
 
-  if (showImagesPickDialog) {
-    PickDocumentDialog(
-      title = "Select Document to Render",
-      documents = documents,
-      onPick = {
-        showImagesPickDialog = false
-        onExportPdfToImages(it)
+  // Real AES-256 Password Protection Dialog (PdfBox-Android StandardProtectionPolicy!)
+  if (showPasswordDialog) {
+    val doc = documents.firstOrNull()
+    var pwd by remember { mutableStateOf("") }
+    AlertDialog(
+      onDismissRequest = { showPasswordDialog = false },
+      title = { Text("Lock PDF (AES-256)") },
+      text = {
+        if (doc == null) Text("Scan or import a document first.")
+        else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Encrypts \"${doc.title}\" with PdfBox-Android AES-256 (not stored locally).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          OutlinedTextField(
+            value = pwd,
+            onValueChange = { pwd = it },
+            label = { Text("Open password (min 4 chars)") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+          )
+        }
       },
-      onDismiss = { showImagesPickDialog = false },
+      confirmButton = {
+        TextButton(
+          enabled = doc != null && pwd.length >= 4,
+          onClick = {
+            if (doc != null) {
+              onExportPdfWithOptions(doc.id, PrecisionPdfWriter.PdfExportOptions(), pwd)
+            }
+            showPasswordDialog = false
+          },
+        ) { Text("Encrypt & Share") }
+      },
+      dismissButton = { TextButton(onClick = { showPasswordDialog = false }) { Text("Cancel") } },
     )
   }
 
-  if (showOcrPickDialog) {
-    PickDocumentDialog(
-      title = "Select Document for Transcript",
-      documents = documents,
-      onPick = {
-        showOcrPickDialog = false
-        onOpenOcrExport(it)
-      },
-      onDismiss = { showOcrPickDialog = false },
-    )
-  }
-}
-
-@Composable
-private fun ToolRowCard(
-  icon: ImageVector,
-  title: String,
-  subtitle: String,
-  testTag: String,
-  onClick: () -> Unit,
-) {
-  Card(
-    onClick = onClick,
-    shape = MaterialTheme.shapes.medium,
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    modifier = Modifier
-      .fillMaxWidth()
-      .testTag(testTag),
-  ) {
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(14.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      Surface(
-        shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.size(44.dp),
-      ) {
-        Icon(
-          imageVector = icon,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.onPrimaryContainer,
-          modifier = Modifier.padding(10.dp),
-        )
-      }
-      Column(modifier = Modifier.weight(1f)) {
-        Text(title, style = MaterialTheme.typography.titleSmall)
-        Text(
-          subtitle,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-      Icon(
-        Icons.Rounded.ChevronRight,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-    }
-  }
-}
-
-@Composable
-private fun PickDocumentDialog(
-  title: String,
-  documents: List<DocumentEntity>,
-  onPick: (String) -> Unit,
-  onDismiss: () -> Unit,
-) {
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(title) },
-    text = {
-      if (documents.isEmpty()) {
-        Text("Scan or import a document first.")
-      } else {
-        LazyColumn(modifier = Modifier.height(260.dp)) {
+  docPickerTitle?.let { title ->
+    AlertDialog(
+      onDismissRequest = { docPickerTitle = null },
+      title = { Text(title) },
+      text = {
+        if (documents.isEmpty()) Text("Scan or import a document first.")
+        else LazyColumn(modifier = Modifier.height(260.dp)) {
           items(documents, key = { it.id }) { doc ->
             Row(
               modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onPick(doc.id) }
-                .padding(vertical = 10.dp, horizontal = 4.dp),
+                .clickable { docPickerTitle = null; docPickerAction(doc.id) }
+                .padding(vertical = 10.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(doc.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Text(
-                  "${doc.pageCount} page(s) • ${doc.sourceType}",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text("${doc.pageCount} page(s)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
               }
               Icon(Icons.Rounded.ChevronRight, contentDescription = null)
             }
           }
         }
+      },
+      confirmButton = {},
+      dismissButton = { TextButton(onClick = { docPickerTitle = null }) { Text("Close") } },
+    )
+  }
+}
+
+@Composable
+private fun ToolGridCard(tool: ToolTileDef, modifier: Modifier = Modifier) {
+  val iconTint = if (tool.isPdf) TileCoral else TilePurple
+  val iconBg = if (tool.isPdf) TileCoralBg else TilePurpleBg
+
+  Surface(
+    onClick = tool.onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surface,
+    modifier = modifier
+      .aspectRatio(0.84f)
+      .testTag("tool_tile_${tool.id}"),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = 6.dp, vertical = 10.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+    ) {
+      Box(
+        modifier = Modifier
+          .size(44.dp)
+          .clip(RoundedCornerShape(13.dp))
+          .background(iconBg),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(tool.icon, contentDescription = tool.label, tint = iconTint, modifier = Modifier.size(22.dp))
       }
-    },
-    confirmButton = {},
-    dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-  )
+      Spacer(modifier = Modifier.height(8.dp))
+      Text(
+        text = tool.label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
 }
 
 @Composable
@@ -450,7 +474,7 @@ fun PdfInspectionDialog(
     title = {
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-        Text("PDF Structural Inspection")
+        Text("PDF Inspection")
       }
     },
     text = {
@@ -458,28 +482,20 @@ fun PdfInspectionDialog(
         InspectLine("File", inspection.fileName)
         InspectLine("Size", formatBytes(inspection.fileSizeBytes))
         InspectLine("Pages", inspection.pageCount.toString())
-        InspectLine(
-          "Page 1 (pt)",
-          String.format(Locale.US, "%.1f × %.1f pt", inspection.firstPageWidthPt, inspection.firstPageHeightPt),
-        )
-        InspectLine("Encrypted", if (inspection.isEncrypted) "Yes (/Encrypt)" else "No")
+        InspectLine("Page 1 (pt)", String.format(Locale.US, "%.1f × %.1f pt", inspection.firstPageWidthPt, inspection.firstPageHeightPt))
+        InspectLine("Encrypted", if (inspection.isEncrypted) "Yes (Protected)" else "No")
         InspectLine("AcroForm / XFA", "${if (inspection.hasAcroForm) "Yes" else "No"} / ${if (inspection.hasXfa) "Yes" else "No"}")
         InspectLine("Bookmarks / Annots", "${if (inspection.hasOutlines) "Yes" else "No"} / ${if (inspection.hasAnnotations) "Yes" else "No"}")
-        InspectLine("JPX / JPEG2000", if (inspection.hasJpx) "Detected (Unsupported)" else "None")
+        InspectLine("JPX / JPEG2000", if (inspection.hasJpx) "Detected" else "None")
         InspectLine("SHA-256", inspection.sha256.take(20) + "…")
         if (inspection.warnings.isNotEmpty()) {
           Spacer(modifier = Modifier.height(4.dp))
-          NoticeBanner(
-            text = inspection.warnings.joinToString("\n• ", prefix = "• "),
-            isWarning = true,
-          )
+          NoticeBanner(text = inspection.warnings.joinToString("\n• ", prefix = "• "), isWarning = true)
         }
       }
     },
     confirmButton = {
-      TextButton(onClick = onDismiss, modifier = Modifier.testTag("pdf_inspect_close")) {
-        Text("Close")
-      }
+      TextButton(onClick = onDismiss, modifier = Modifier.testTag("pdf_inspect_close")) { Text("Close") }
     },
   )
 }
@@ -488,7 +504,6 @@ fun PdfInspectionDialog(
 private fun InspectLine(label: String, value: String) {
   Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
     Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Spacer(modifier = Modifier.width(8.dp))
     Text(value, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
   }
 }

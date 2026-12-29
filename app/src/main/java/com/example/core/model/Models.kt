@@ -31,11 +31,12 @@ data class DocumentQuad(
 
 enum class FilterType(val displayName: String, val description: String) {
   NATURAL("Natural", "Gentle balanced contrast"),
-  MAGIC_COLOR("Magic Color", "Balanced lighting with color protection"),
-  SHARP_TEXT("Sharp Text", "Crisp text edges without halos"),
-  BLACK_WHITE("B&W", "Adaptive ink threshold (documents only)"),
+  MAGIC_COLOR("Magic color", "Balanced lighting with color protection"),
+  BLACK_WHITE("B&W", "Adaptive Gaussian threshold (documents)"),
   GRAYSCALE("Grayscale", "Tonal luminance preservation"),
-  INK_SAVER("Ink Saver", "Lighter background to reduce toner"),
+  SHARP_TEXT("Sharp text", "Crisp text edges without halos"),
+  INK_SAVER("Ink saver", "Lighter background to reduce toner"),
+  ORIGINAL("Original", "Unmodified captured image"),
 }
 
 enum class EnhanceProfile(val displayName: String, val defaultFilter: FilterType) {
@@ -151,12 +152,14 @@ data class PdfInspection(
   val warnings: List<String>,
 )
 
-enum class PdfPageSize(val displayName: String, val widthMm: Double, val heightMm: Double) {
-  A4("A4 (210 × 297 mm)", 210.0, 297.0),
-  A5("A5 (148 × 210 mm)", 148.0, 210.0),
-  LETTER("Letter (216 × 279 mm)", 215.9, 279.4),
-  LEGAL("Legal (216 × 356 mm)", 215.9, 355.6),
-  ORIGINAL("Original Ratio", 0.0, 0.0),
+enum class PdfPageSize(val displayName: String, val shortLabel: String, val widthMm: Double, val heightMm: Double) {
+  A4("A4 (210 × 297 mm)", "A4", 210.0, 297.0),
+  A5("A5 (148 × 210 mm)", "A5", 148.0, 210.0),
+  LETTER("Letter (216 × 279 mm)", "Letter", 215.9, 279.4),
+  LEGAL("Legal (216 × 356 mm)", "Legal", 215.9, 355.6),
+  PHOTO_4X6("4×6 (102 × 152 mm)", "4×6", 101.6, 152.4),
+  A3("A3 (297 × 420 mm)", "A3", 297.0, 420.0),
+  ORIGINAL("Original Ratio", "Orig", 0.0, 0.0),
 }
 
 enum class BuiltInStamp(val label: String, val colorHex: Long) {

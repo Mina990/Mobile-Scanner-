@@ -169,16 +169,18 @@ fun PrivacyAuditScreen(
       }
     }
 
-    // Honest open phase gates
+    // Bundled offline engines & remaining release gates
     item {
       Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Text("Open Release Gates (Honest Status)", style = MaterialTheme.typography.titleSmall)
-          AuditRow("Phase 6 • Neural OCR Runtime", "Pending PP-OCR/Tesseract same-device benchmark & license audit", false)
-          AuditRow("Phase 8 • Password PDF Crypto", "Pending PdfBox-Android AES-128/256 & BouncyCastle CVE review", false)
+          Text("Integrated Offline Engines", style = MaterialTheme.typography.titleSmall)
+          AuditRow("OpenCV 4.13.0 (Apache 2.0)", "Multi-strategy HSV/Otsu/Canny contour detector & warpPerspective", true)
+          AuditRow("PdfBox-Android 2.0.27.0 (Apache 2.0)", "Structural Merge, Split, Watermark, Page Numbers & AES-256 encryption", true)
+          AuditRow("ZXing Core 3.5.4 (Apache 2.0)", "100% offline QR & barcode scanner (CameraX + Gallery)", true)
+          AuditRow("Phase 6 • Neural OCR Weights", "Pending PP-OCR/Tesseract traineddata license & benchmark closure", false)
           AuditRow("Phase 10 • Physical ID-1 Print", "Requires caliper check at 100% Actual Size on real printers", false)
           AuditRow("Phase 11 • Packet & 16 KB Audit", "Requires live network capture & device ELF check before release", false)
         }

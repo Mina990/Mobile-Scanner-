@@ -41,7 +41,7 @@ class StorageManager(private val context: Context) {
   private val keyDarkTheme = booleanPreferencesKey("dark_theme_enabled")
 
   val autoDetectFlow: Flow<Boolean> = context.dataStore.data.map { it[keyAutoDetect] ?: true }
-  val darkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[keyDarkTheme] ?: false }
+  val darkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[keyDarkTheme] ?: true }
 
   suspend fun setAutoDetect(enabled: Boolean) {
     context.dataStore.edit { it[keyAutoDetect] = enabled }
@@ -190,6 +190,32 @@ class StorageManager(private val context: Context) {
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     context.startActivity(chooser)
+  }
+
+  /** Shares a temporary copy directly to WhatsApp if installed, falling back to Android Sharesheet. */
+  fun shareFileToWhatsApp(file: File, mimeType: String, title: String) {
+    val safeName = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    val tempShare = File(sharedCacheRoot, safeName)
+    file.copyTo(tempShare, overwrite = true)
+    val uri = FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      tempShare,
+    )
+    val waIntent = Intent(Intent.ACTION_SEND).apply {
+      type = mimeType
+      putExtra(Intent.EXTRA_STREAM, uri)
+      clipData = ClipData.newRawUri(safeName, uri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      setPackage("com.whatsapp")
+    }
+    val resolved = context.packageManager.resolveActivity(waIntent, 0)
+    if (resolved != null) {
+      context.startActivity(waIntent)
+    } else {
+      shareFileViaSheets(file, mimeType, title)
+    }
   }
 
   /** Copies a local export file into a user-chosen SAF destination URI. */

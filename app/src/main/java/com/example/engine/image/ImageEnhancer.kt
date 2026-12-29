@@ -1,19 +1,25 @@
 package com.example.engine.image
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import com.example.core.model.EnhanceProfile
 import com.example.core.model.FilterType
 import com.example.core.model.QualityMetrics
-import kotlin.math.abs
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Offline Image Enhancement Engine with all 6 PRD filters, separate Document/ID/Photo profiles,
- * and Quality Guard degradation warnings (PRD Section 7).
+ * OpenCV 4.13.0 Image Enhancement Engine supporting all 7 modes (Natural, Magic color, B&W,
+ * Grayscale, Sharp text, Ink saver, Original), Paper color brightness tuning, separate
+ * Document/ID/Photo profiles, and Quality Guard degradation checks (PRD Section 7).
  */
 object ImageEnhancer {
 
@@ -26,273 +32,234 @@ object ImageEnhancer {
     source: Bitmap,
     filter: FilterType,
     profile: EnhanceProfile,
+    paperColor: Float = 0.55f, // 0f = darker/warmer natural, 1f = crisp bright white paper
   ): EnhancementResult {
-    // Protect ID Card portraits/stamps/security elements: soften B&W warning if selected
-    val w = source.width
-    val h = source.height
-    val srcPixels = IntArray(w * h)
-    source.getPixels(srcPixels, 0, w, 0, 0, w, h)
-
-    val outPixels = when (filter) {
-      FilterType.NATURAL -> applyNatural(srcPixels, profile)
-      FilterType.MAGIC_COLOR -> applyMagicColor(srcPixels, w, h, profile)
-      FilterType.SHARP_TEXT -> applySharpText(srcPixels, w, h, profile)
-      FilterType.BLACK_WHITE -> applyAdaptiveThreshold(srcPixels, w, h)
-      FilterType.GRAYSCALE -> applyGrayscale(srcPixels)
-      FilterType.INK_SAVER -> applyInkSaver(srcPixels, w, h)
+    if (filter == FilterType.ORIGINAL) {
+      val copy = source.copy(Bitmap.Config.ARGB_8888, false)
+      return EnhancementResult(
+        copy,
+        QualityMetrics(0f, 0f, 0f, colorShiftWarning = false, isBlurry = false, hasGlare = false),
+      )
     }
 
-    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    out.setPixels(outPixels, 0, w, 0, 0, w, h)
+    val processed = try {
+      applyWithOpenCv(source, filter, profile, paperColor.coerceIn(0f, 1f))
+    } catch (_: Throwable) {
+      source.copy(Bitmap.Config.ARGB_8888, false)
+    }
 
-    val guard = evaluateOutputQuality(srcPixels, outPixels, filter, profile)
-    return EnhancementResult(out, guard)
+    val guard = evaluateOutputQuality(source, processed, filter, profile)
+    return EnhancementResult(processed, guard)
   }
 
-  private fun applyNatural(src: IntArray, profile: EnhanceProfile): IntArray {
-    val out = IntArray(src.size)
-    // Gentle percentile contrast stretch (no aggressive sharpening or clipping)
-    val hist = IntArray(256)
-    for (p in src) {
-      val lum = luma(p)
-      hist[lum]++
-    }
-    val lowCut = (src.size * if (profile == EnhanceProfile.ID_CARD) 0.004 else 0.01).toInt()
-    val highCut = (src.size * 0.992).toInt()
-    var acc = 0
-    var minL = 0
-    var maxL = 255
-    for (i in 0..255) {
-      acc += hist[i]
-      if (acc >= lowCut) { minL = i; break }
-    }
-    acc = 0
-    for (i in 0..255) {
-      acc += hist[i]
-      if (acc >= highCut) { maxL = i; break }
-    }
-    val span = (maxL - minL).coerceAtLeast(100)
-    val strength = if (profile == EnhanceProfile.ID_CARD) 0.45f else 0.65f
-    for (i in src.indices) {
-      val p = src[i]
-      val a = p ushr 24
-      val r = (p shr 16) and 0xFF
-      val g = (p shr 8) and 0xFF
-      val b = p and 0xFF
-      val nr = blendChannel(r, (((r - minL) * 255f) / span).coerceIn(0f, 255f), strength)
-      val ng = blendChannel(g, (((g - minL) * 255f) / span).coerceIn(0f, 255f), strength)
-      val nb = blendChannel(b, (((b - minL) * 255f) / span).coerceIn(0f, 255f), strength)
-      out[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
-    }
-    return out
-  }
+  private fun applyWithOpenCv(
+    source: Bitmap,
+    filter: FilterType,
+    profile: EnhanceProfile,
+    paperColor: Float,
+  ): Bitmap {
+    val rgba = Mat()
+    val rgb = Mat()
+    val outRgb = Mat()
+    val outRgba = Mat()
 
-  /** Illumination-normalized color enhancement using fast integral-image background estimation. */
-  private fun applyMagicColor(src: IntArray, w: Int, h: Int, profile: EnhanceProfile): IntArray {
-    val bgRadius = (max(w, h) / 14).coerceIn(10, 48)
-    val lumaArr = IntArray(src.size) { luma(src[it]) }
-    val bg = boxBlurGray(lumaArr, w, h, bgRadius)
-    val out = IntArray(src.size)
-    val strength = when (profile) {
-      EnhanceProfile.ID_CARD -> 0.50f
-      EnhanceProfile.PHOTO -> 0.40f
-      EnhanceProfile.DOCUMENT -> 0.88f
-    }
-    val targetBg = 242f
-    for (i in src.indices) {
-      val p = src[i]
-      val a = p ushr 24
-      val r = (p shr 16) and 0xFF
-      val g = (p shr 8) and 0xFF
-      val b = p and 0xFF
-      val localBg = bg[i].coerceAtLeast(45)
-      val gain = (targetBg / localBg).coerceIn(0.85f, 1.85f)
-      val appliedGain = 1f + (gain - 1f) * strength
-      val sr = (r * appliedGain).coerceIn(0f, 255f)
-      val sg = (g * appliedGain).coerceIn(0f, 255f)
-      val sb = (b * appliedGain).coerceIn(0f, 255f)
-      // Mild S-curve for crisp text legibility on documents
-      val nr = if (profile == EnhanceProfile.DOCUMENT) gentleSCurve(sr).roundToInt() else sr.roundToInt()
-      val ng = if (profile == EnhanceProfile.DOCUMENT) gentleSCurve(sg).roundToInt() else sg.roundToInt()
-      val nb = if (profile == EnhanceProfile.DOCUMENT) gentleSCurve(sb).roundToInt() else sb.roundToInt()
-      out[i] = (a shl 24) or (nr.coerceIn(0, 255) shl 16) or (ng.coerceIn(0, 255) shl 8) or nb.coerceIn(0, 255)
-    }
-    return out
-  }
+    try {
+      Utils.bitmapToMat(source, rgba)
+      Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
 
-  /** Restrained luminance unsharp mask with overshoot clamp to avoid edge halos/ringing. */
-  private fun applySharpText(src: IntArray, w: Int, h: Int, profile: EnhanceProfile): IntArray {
-    val lumaArr = IntArray(src.size) { luma(src[it]) }
-    val blurred = boxBlurGray(lumaArr, w, h, 2)
-    val amount = if (profile == EnhanceProfile.ID_CARD) 0.55f else 1.05f
-    val out = IntArray(src.size)
-    for (i in src.indices) {
-      val p = src[i]
-      val a = p ushr 24
-      val r = (p shr 16) and 0xFF
-      val g = (p shr 8) and 0xFF
-      val b = p and 0xFF
-      val diff = (lumaArr[i] - blurred[i]).coerceIn(-36, 36)
-      val delta = (diff * amount).roundToInt()
-      val nr = (r + delta).coerceIn(0, 255)
-      val ng = (g + delta).coerceIn(0, 255)
-      val nb = (b + delta).coerceIn(0, 255)
-      out[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
-    }
-    return out
-  }
-
-  /** Local adaptive threshold (Sauvola-inspired fast integral box mean) for clean B&W document text. */
-  private fun applyAdaptiveThreshold(src: IntArray, w: Int, h: Int): IntArray {
-    val radius = (max(w, h) / 28).coerceIn(7, 24)
-    val lumaArr = IntArray(src.size) { luma(src[it]) }
-    val localMean = boxBlurGray(lumaArr, w, h, radius)
-    val out = IntArray(src.size)
-    val bias = 10
-    for (i in src.indices) {
-      val a = src[i] ushr 24
-      val v = if (lumaArr[i] < localMean[i] - bias) 18 else 255
-      out[i] = (a shl 24) or (v shl 16) or (v shl 8) or v
-    }
-    return out
-  }
-
-  private fun applyGrayscale(src: IntArray): IntArray {
-    val out = IntArray(src.size)
-    for (i in src.indices) {
-      val p = src[i]
-      val a = p ushr 24
-      val lum = luma(p)
-      out[i] = (a shl 24) or (lum shl 16) or (lum shl 8) or lum
-    }
-    return out
-  }
-
-  /** Reduces toner/ink usage by brightening paper background while preserving fine lines and text. */
-  private fun applyInkSaver(src: IntArray, w: Int, h: Int): IntArray {
-    val base = applyMagicColor(src, w, h, EnhanceProfile.DOCUMENT)
-    val out = IntArray(base.size)
-    for (i in base.indices) {
-      val p = base[i]
-      val a = p ushr 24
-      val r = (p shr 16) and 0xFF
-      val g = (p shr 8) and 0xFF
-      val b = p and 0xFF
-      val lum = (r * 77 + g * 150 + b * 29) shr 8
-      val lift = when {
-        lum > 185 -> 1.0f // Lift near-white paper cleanly to pure white
-        lum > 95 -> 0.42f // Lighten heavy shaded fills
-        else -> 0.14f     // Keep dark ink/thin stamps clearly legible
+      when (filter) {
+        FilterType.NATURAL -> applyNatural(rgb, outRgb, profile, paperColor)
+        FilterType.MAGIC_COLOR -> applyMagicColor(rgb, outRgb, profile, paperColor)
+        FilterType.BLACK_WHITE -> applyAdaptiveBw(rgb, outRgb, paperColor)
+        FilterType.GRAYSCALE -> applyGrayscale(rgb, outRgb, paperColor)
+        FilterType.SHARP_TEXT -> applySharpText(rgb, outRgb, profile, paperColor)
+        FilterType.INK_SAVER -> applyInkSaver(rgb, outRgb, paperColor)
+        FilterType.ORIGINAL -> rgb.copyTo(outRgb)
       }
-      val nr = (r + ((255 - r) * lift)).roundToInt().coerceIn(0, 255)
-      val ng = (g + ((255 - g) * lift)).roundToInt().coerceIn(0, 255)
-      val nb = (b + ((255 - b) * lift)).roundToInt().coerceIn(0, 255)
-      out[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+
+      Imgproc.cvtColor(outRgb, outRgba, Imgproc.COLOR_RGB2RGBA)
+      val outBmp = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+      Utils.matToBitmap(outRgba, outBmp)
+      return outBmp
+    } finally {
+      rgba.release(); rgb.release(); outRgb.release(); outRgba.release()
     }
-    return out
+  }
+
+  /** Gentle contrast/brightness preservation without aggressive sharpening or color shift. */
+  private fun applyNatural(rgb: Mat, out: Mat, profile: EnhanceProfile, paperColor: Float) {
+    val alpha = if (profile == EnhanceProfile.ID_CARD) 1.04 + paperColor * 0.14 else 1.08 + paperColor * 0.24
+    val beta = (paperColor - 0.5) * (if (profile == EnhanceProfile.ID_CARD) 22.0 else 44.0)
+    rgb.convertTo(out, -1, alpha, beta)
+  }
+
+  /** Illumination-normalized color enhancement using OpenCV GaussianBlur background division. */
+  private fun applyMagicColor(rgb: Mat, out: Mat, profile: EnhanceProfile, paperColor: Float) {
+    val bgSize = oddKernel((max(rgb.cols(), rgb.rows()) / 12).coerceIn(25, 101))
+    val channels = ArrayList<Mat>(3)
+    val divided = ArrayList<Mat>(3)
+    Core.split(rgb, channels)
+    try {
+      val targetPaper = if (profile == EnhanceProfile.ID_CARD) 232.0 + paperColor * 18.0 else 235.0 + paperColor * 20.0
+      val blendStrength = when (profile) {
+        EnhanceProfile.ID_CARD -> 0.45 + paperColor * 0.18
+        EnhanceProfile.PHOTO -> 0.32 + paperColor * 0.18
+        EnhanceProfile.DOCUMENT -> 0.68 + paperColor * 0.30
+      }
+
+      val bg = Mat()
+      val div = Mat()
+      for (ch in channels) {
+        Imgproc.GaussianBlur(ch, bg, Size(bgSize.toDouble(), bgSize.toDouble()), 0.0)
+        // Avoid divide-by-zero on dark ink
+        Core.max(bg, Scalar(42.0), bg)
+        Core.divide(ch, bg, div, targetPaper)
+        val blended = Mat()
+        Core.addWeighted(div, blendStrength, ch, 1.0 - blendStrength, 0.0, blended)
+        divided.add(blended)
+      }
+      bg.release()
+      div.release()
+
+      Core.merge(divided, out)
+      // Mild CLAHE-like contrast polish on document text
+      if (profile == EnhanceProfile.DOCUMENT) {
+        val alpha = 1.06 + paperColor * 0.16
+        val beta = -8.0 + (paperColor - 0.5) * 20.0
+        out.convertTo(out, -1, alpha, beta)
+      }
+    } finally {
+      channels.forEach { it.release() }
+      divided.forEach { it.release() }
+    }
+  }
+
+  /** OpenCV Adaptive Gaussian Threshold for crisp B&W text on unevenly lit pages. */
+  private fun applyAdaptiveBw(rgb: Mat, out: Mat, paperColor: Float) {
+    val gray = Mat()
+    val bw = Mat()
+    try {
+      Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+      val blockSize = oddKernel((max(rgb.cols(), rgb.rows()) / 38).coerceIn(15, 45))
+      // Higher paperColor = stronger cleanup of faint paper shadows (lower C constant)
+      val cVal = (16.0 - paperColor * 10.0).coerceIn(4.0, 18.0)
+      Imgproc.adaptiveThreshold(
+        gray, bw, 255.0,
+        Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+        Imgproc.THRESH_BINARY,
+        blockSize, cVal,
+      )
+      Imgproc.cvtColor(bw, out, Imgproc.COLOR_GRAY2RGB)
+    } finally {
+      gray.release(); bw.release()
+    }
+  }
+
+  /** Grayscale luminance preservation with paper brightness control. */
+  private fun applyGrayscale(rgb: Mat, out: Mat, paperColor: Float) {
+    val gray = Mat()
+    val claheOut = Mat()
+    try {
+      Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+      val clahe = Imgproc.createCLAHE(1.6, Size(8.0, 8.0))
+      clahe.apply(gray, claheOut)
+      val alpha = 1.0 + paperColor * 0.25
+      val beta = (paperColor - 0.45) * 38.0
+      claheOut.convertTo(claheOut, -1, alpha, beta)
+      Imgproc.cvtColor(claheOut, out, Imgproc.COLOR_GRAY2RGB)
+    } finally {
+      gray.release(); claheOut.release()
+    }
+  }
+
+  /** Restrained unsharp mask over illumination-normalized image to boost text legibility without halos. */
+  private fun applySharpText(rgb: Mat, out: Mat, profile: EnhanceProfile, paperColor: Float) {
+    val base = Mat()
+    val blur = Mat()
+    try {
+      applyMagicColor(rgb, base, profile, paperColor)
+      Imgproc.GaussianBlur(base, blur, Size(0.0, 0.0), 1.6)
+      val amount = if (profile == EnhanceProfile.ID_CARD) 1.35 else 1.65
+      Core.addWeighted(base, amount, blur, -(amount - 1.0), 0.0, out)
+    } finally {
+      base.release(); blur.release()
+    }
+  }
+
+  /** Ink Saver: lifts paper background cleanly to pure white while retaining readable dark text/stamps. */
+  private fun applyInkSaver(rgb: Mat, out: Mat, paperColor: Float) {
+    val norm = Mat()
+    try {
+      applyMagicColor(rgb, norm, EnhanceProfile.DOCUMENT, paperColor = (0.72f + paperColor * 0.28f).coerceAtMost(1f))
+      val lift = Mat(norm.size(), CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
+      val weight = 0.28 + paperColor * 0.20
+      Core.addWeighted(norm, 1.0 - weight * 0.35, lift, weight * 0.35, 0.0, out)
+      // Gently push near-white paper pixels to pure 255
+      val thresh = (205.0 - paperColor * 26.0).coerceIn(170.0, 225.0)
+      val gray = Mat()
+      val whiteMask = Mat()
+      Imgproc.cvtColor(out, gray, Imgproc.COLOR_RGB2GRAY)
+      Imgproc.threshold(gray, whiteMask, thresh, 255.0, Imgproc.THRESH_BINARY)
+      out.setTo(Scalar(255.0, 255.0, 255.0), whiteMask)
+      gray.release(); whiteMask.release(); lift.release()
+    } finally {
+      norm.release()
+    }
   }
 
   private fun evaluateOutputQuality(
-    src: IntArray,
-    out: IntArray,
+    source: Bitmap,
+    outBmp: Bitmap,
     filter: FilterType,
     profile: EnhanceProfile,
   ): QualityMetrics {
-    var clipped = 0
-    var colorDiffSum = 0.0
-    val step = max(1, out.size / 4000)
-    var samples = 0
-    for (i in out.indices step step) {
-      val op = out[i]
-      val ol = luma(op)
-      if (ol <= 2 || ol >= 253) clipped++
-      val sp = src[i]
-      val dr = ((sp shr 16) and 0xFF) - ((op shr 16) and 0xFF)
-      val dg = ((sp shr 8) and 0xFF) - ((op shr 8) and 0xFF)
-      val db = (sp and 0xFF) - (op and 0xFF)
-      colorDiffSum += sqrt((dr * dr + dg * dg + db * db).toDouble())
-      samples++
-    }
-    val clipFrac = clipped.toFloat() / samples.coerceAtLeast(1)
-    val avgDelta = colorDiffSum / samples.coerceAtLeast(1)
-    val colorShiftWarning = profile == EnhanceProfile.ID_CARD &&
-      (filter == FilterType.BLACK_WHITE || avgDelta > 58.0)
-    val warning = when {
-      profile == EnhanceProfile.ID_CARD && filter == FilterType.BLACK_WHITE ->
-        "B&W is not recommended for color ID cards — may obscure portraits, stamps, or security marks."
-      colorShiftWarning ->
-        "Strong color shift detected on ID Card profile. Consider Natural or toggle Original."
-      filter != FilterType.BLACK_WHITE && filter != FilterType.INK_SAVER && clipFrac > 0.72f ->
-        "High clipping detected — check fine text and stamp visibility."
-      else -> null
-    }
-    return QualityMetrics(
-      blurScore = 0f,
-      glareFraction = 0f,
-      clippingFraction = clipFrac,
-      colorShiftWarning = colorShiftWarning,
-      isBlurry = false,
-      hasGlare = false,
-      warningMessage = warning,
-    )
-  }
-
-  private fun boxBlurGray(src: IntArray, w: Int, h: Int, radius: Int): IntArray {
-    // O(W*H) integral image box filter for fast, artifact-free local background estimation
-    val integral = LongArray((w + 1) * (h + 1))
-    val stride = w + 1
-    for (y in 0 until h) {
-      var rowSum = 0L
-      val srcRow = y * w
-      val intRow = (y + 1) * stride
-      val prevRow = y * stride
-      for (x in 0 until w) {
-        rowSum += src[srcRow + x]
-        integral[intRow + x + 1] = integral[prevRow + x + 1] + rowSum
+    val w = min(source.width, 120)
+    val h = min(source.height, 120)
+    val sSmall = Bitmap.createScaledBitmap(source, w, h, false)
+    val oSmall = Bitmap.createScaledBitmap(outBmp, w, h, false)
+    return try {
+      val sPx = IntArray(w * h)
+      val oPx = IntArray(w * h)
+      sSmall.getPixels(sPx, 0, w, 0, 0, w, h)
+      oSmall.getPixels(oPx, 0, w, 0, 0, w, h)
+      var clipped = 0
+      var diffSum = 0.0
+      for (i in sPx.indices) {
+        val sp = sPx[i]; val op = oPx[i]
+        val ol = (((op shr 16) and 0xFF) * 77 + ((op shr 8) and 0xFF) * 150 + (op and 0xFF) * 29) shr 8
+        if (ol <= 2 || ol >= 253) clipped++
+        val dr = ((sp shr 16) and 0xFF) - ((op shr 16) and 0xFF)
+        val dg = ((sp shr 8) and 0xFF) - ((op shr 8) and 0xFF)
+        val db = (sp and 0xFF) - (op and 0xFF)
+        diffSum += sqrt((dr * dr + dg * dg + db * db).toDouble())
       }
-    }
-    val out = IntArray(src.size)
-    for (y in 0 until h) {
-      val y0 = (y - radius).coerceAtLeast(0)
-      val y1 = (y + radius).coerceAtMost(h - 1)
-      for (x in 0 until w) {
-        val x0 = (x - radius).coerceAtLeast(0)
-        val x1 = (x + radius).coerceAtMost(w - 1)
-        val sum = integral[(y1 + 1) * stride + (x1 + 1)] -
-          integral[y0 * stride + (x1 + 1)] -
-          integral[(y1 + 1) * stride + x0] +
-          integral[y0 * stride + x0]
-        val area = ((x1 - x0 + 1) * (y1 - y0 + 1)).coerceAtLeast(1)
-        out[y * w + x] = (sum / area).toInt()
+      val clipFrac = clipped.toFloat() / sPx.size.coerceAtLeast(1)
+      val avgDelta = diffSum / sPx.size.coerceAtLeast(1)
+      val colorShift = profile == EnhanceProfile.ID_CARD && (filter == FilterType.BLACK_WHITE || avgDelta > 62.0)
+      val warn = when {
+        profile == EnhanceProfile.ID_CARD && filter == FilterType.BLACK_WHITE ->
+          "B&W is not recommended for color ID cards — may obscure portraits or security marks."
+        colorShift ->
+          "Strong color shift detected on ID Card profile. Consider Natural or Original."
+        else -> null
       }
+      QualityMetrics(
+        blurScore = 0f,
+        glareFraction = 0f,
+        clippingFraction = clipFrac,
+        colorShiftWarning = colorShift,
+        isBlurry = false,
+        hasGlare = false,
+        warningMessage = warn,
+      )
+    } finally {
+      if (sSmall !== source) sSmall.recycle()
+      if (oSmall !== outBmp) oSmall.recycle()
     }
-    return out
   }
 
-  private fun gentleSCurve(v: Float): Float {
-    val n = v / 255f
-    val adjusted = when {
-      n < 0.2f -> n * 0.9f
-      n > 0.8f -> 1f - (1f - n) * 0.72f
-      else -> n
-    }
-    return (adjusted * 255f).coerceIn(0f, 255f)
+  private fun oddKernel(value: Int): Int {
+    val v = value.coerceAtLeast(3)
+    return if (v % 2 == 0) v + 1 else v
   }
-
-  private fun blendChannel(original: Int, stretched: Float, strength: Float): Int =
-    (original * (1f - strength) + stretched * strength).roundToInt().coerceIn(0, 255)
-
-  private fun luma(pixel: Int): Int {
-    val r = (pixel shr 16) and 0xFF
-    val g = (pixel shr 8) and 0xFF
-    val b = pixel and 0xFF
-    return (r * 77 + g * 150 + b * 29) shr 8
-  }
-
-  @Suppress("unused")
-  fun isColorPreservingProfile(profile: EnhanceProfile): Boolean =
-    profile == EnhanceProfile.ID_CARD || profile == EnhanceProfile.PHOTO
-
-  @Suppress("unused")
-  fun sampleAverageColor(bitmap: Bitmap): Int = Color.rgb(128, 128, 128)
 }

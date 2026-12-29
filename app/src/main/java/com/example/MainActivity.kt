@@ -8,35 +8,45 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Badge
-import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.rounded.Badge
-import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,10 +57,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -66,28 +81,38 @@ import com.example.ui.screens.AnnotateScreen
 import com.example.ui.screens.CropEditorScreen
 import com.example.ui.screens.DocumentDetailScreen
 import com.example.ui.screens.EnhanceScreen
+import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.IdCardStudioScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.OcrExportScreen
 import com.example.ui.screens.PdfInspectionDialog
+import com.example.ui.screens.PrintStudioScreen
 import com.example.ui.screens.PrivacyAuditScreen
+import com.example.ui.screens.QrReaderScreen
 import com.example.ui.screens.ScanCameraScreen
 import com.example.ui.screens.ToolsHubScreen
 import com.example.ui.theme.ClearScanTheme
+import com.example.ui.theme.ObsidianNav
+import com.example.ui.theme.OrangeGradientEnd
+import com.example.ui.theme.OrangeGradientStart
+import com.example.ui.theme.OrangePrimary
 import com.example.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private object Routes {
-  const val LIBRARY = "library"
-  const val ID_CARD = "id_card"
+  const val HOME = "home"
+  const val FILES = "files"
   const val TOOLS = "tools"
-  const val PRIVACY = "privacy"
+  const val SETTINGS = "settings"
+  const val ID_CARD = "id_card"
+  const val QR = "qr"
   const val CAMERA = "camera/{target}"
   const val CROP = "crop/{pageId}"
   const val ENHANCE = "enhance/{pageId}"
   const val DETAIL = "detail/{docId}"
+  const val PRINT = "print/{docId}"
   const val ANNOTATE = "annotate/{docId}/{pageId}"
   const val OCR = "ocr/{docId}"
 
@@ -95,11 +120,12 @@ private object Routes {
   fun crop(pageId: String) = "crop/$pageId"
   fun enhance(pageId: String) = "enhance/$pageId"
   fun detail(docId: String) = "detail/$docId"
+  fun print(docId: String) = "print/$docId"
   fun annotate(docId: String, pageId: String) = "annotate/$docId/$pageId"
   fun ocr(docId: String) = "ocr/$docId"
 }
 
-private data class TopNavItem(
+private data class BottomTabDef(
   val route: String,
   val labelRes: Int,
   val selectedIcon: ImageVector,
@@ -145,14 +171,12 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
   var inspectionDialogData by remember { mutableStateOf<PdfInspection?>(null) }
   var pendingIdImportSide by remember { mutableStateOf<Boolean?>(null) }
 
-  // Event Snackbar listener
   LaunchedEffect(Unit) {
     viewModel.events.collect { event ->
       snackbarHostState.showSnackbar(event.message)
     }
   }
 
-  // Zero-permission Photo Picker for importing document images
   val importImagesLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25),
   ) { uris: List<Uri> ->
@@ -163,7 +187,6 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
     }
   }
 
-  // Single image picker for ID Card Front/Back import fallback
   val importIdFaceLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri: Uri? ->
@@ -181,7 +204,6 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
     }
   }
 
-  // SAF launcher for importing PDFs into library
   val importPdfLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri: Uri? ->
@@ -192,7 +214,6 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
     }
   }
 
-  // SAF launcher for inspecting an external PDF without importing it
   val inspectPdfLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri: Uri? ->
@@ -203,17 +224,26 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
     }
   }
 
-  val topItems = remember {
+  val tabs = remember {
     listOf(
-      TopNavItem(Routes.LIBRARY, R.string.nav_library, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_library"),
-      TopNavItem(Routes.ID_CARD, R.string.nav_id_card, Icons.Rounded.Badge, Icons.Outlined.Badge, "nav_id_card"),
-      TopNavItem(Routes.TOOLS, R.string.nav_tools, Icons.Rounded.Build, Icons.Outlined.Build, "nav_tools"),
+      BottomTabDef(Routes.HOME, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
+      BottomTabDef(Routes.FILES, R.string.nav_files, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_files"),
+      BottomTabDef(Routes.TOOLS, R.string.nav_tools, Icons.Rounded.GridView, Icons.Outlined.GridView, "nav_tools"),
+      BottomTabDef(Routes.SETTINGS, R.string.nav_settings, Icons.Rounded.Tune, Icons.Outlined.Tune, "nav_settings"),
     )
+  }
+
+  fun goTab(route: String) {
+    navController.navigate(route) {
+      popUpTo(Routes.HOME) { saveState = true }
+      launchSingleTop = true
+      restoreState = true
+    }
   }
 
   val navBackStack by navController.currentBackStackEntryAsState()
   val currentRoute = navBackStack?.destination?.route
-  val showChrome = currentRoute == Routes.LIBRARY || currentRoute == Routes.ID_CARD || currentRoute == Routes.TOOLS
+  val showChrome = currentRoute in setOf(Routes.HOME, Routes.FILES, Routes.TOOLS, Routes.SETTINGS)
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val useRail = maxWidth >= 600.dp
@@ -221,92 +251,68 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
     Row(modifier = Modifier.fillMaxSize()) {
       if (useRail && showChrome) {
         NavigationRail(
-          containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+          containerColor = ObsidianNav,
           modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars),
         ) {
           Spacer(modifier = Modifier.weight(1f))
-          topItems.forEach { item ->
-            val selected = currentRoute == item.route
+          tabs.forEach { tab ->
+            val sel = currentRoute == tab.route
             NavigationRailItem(
-              selected = selected,
-              onClick = {
-                if (!selected) {
-                  navController.navigate(item.route) {
-                    popUpTo(Routes.LIBRARY) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
-                  }
-                }
-              },
-              icon = {
-                Icon(
-                  imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                  contentDescription = stringResource(item.labelRes),
-                )
-              },
-              label = { Text(stringResource(item.labelRes)) },
-              modifier = Modifier.testTag("${item.testTag}_rail"),
+              selected = sel,
+              onClick = { goTab(tab.route) },
+              icon = { Icon(if (sel) tab.selectedIcon else tab.unselectedIcon, contentDescription = stringResource(tab.labelRes)) },
+              label = { Text(stringResource(tab.labelRes)) },
             )
           }
           Spacer(modifier = Modifier.weight(1f))
-          NavigationRailItem(
-            selected = false,
-            onClick = { navController.navigate(Routes.PRIVACY) },
-            icon = { Icon(Icons.Outlined.Security, contentDescription = "Privacy Center") },
-            label = { Text("Privacy") },
-            modifier = Modifier.testTag("nav_privacy_rail"),
-          )
         }
       }
 
       Scaffold(
         modifier = Modifier.weight(1f),
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-          if (!useRail && showChrome) {
-            NavigationBar(
-              containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-              windowInsets = WindowInsets.navigationBars,
-            ) {
-              topItems.forEach { item ->
-                val selected = currentRoute == item.route
-                NavigationBarItem(
-                  selected = selected,
-                  onClick = {
-                    if (!selected) {
-                      navController.navigate(item.route) {
-                        popUpTo(Routes.LIBRARY) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                      }
-                    }
-                  },
-                  icon = {
-                    Icon(
-                      imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                      contentDescription = stringResource(item.labelRes),
-                    )
-                  },
-                  label = { Text(stringResource(item.labelRes)) },
-                  modifier = Modifier.testTag(item.testTag),
-                )
-              }
-            }
-          }
-        },
       ) { innerPadding ->
         Box(
           modifier = Modifier
             .fillMaxSize()
-            .padding(innerPadding),
-          contentAlignment = Alignment.TopCenter,
+            .padding(top = innerPadding.calculateTopPadding()),
         ) {
           NavHost(
             navController = navController,
-            startDestination = Routes.LIBRARY,
+            startDestination = Routes.HOME,
             modifier = Modifier.fillMaxSize(),
           ) {
-            composable(Routes.LIBRARY) {
+            composable(Routes.HOME) {
+              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                HomeScreen(
+                  documents = documents,
+                  onScanClick = { navController.navigate(Routes.camera("scan")) },
+                  onGalleryClick = {
+                    importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                  },
+                  onOpenPdfClick = { importPdfLauncher.launch(arrayOf("application/pdf")) },
+                  onIdCardClick = { navController.navigate(Routes.ID_CARD) },
+                  onImageToTextClick = {
+                    val first = documents.firstOrNull()
+                    if (first != null) navController.navigate(Routes.ocr(first.id))
+                    else goTab(Routes.TOOLS)
+                  },
+                  onMergePdfClick = { goTab(Routes.TOOLS) },
+                  onPrintClick = {
+                    val first = documents.firstOrNull()
+                    if (first != null) navController.navigate(Routes.print(first.id))
+                    else goTab(Routes.TOOLS)
+                  },
+                  onSearchClick = { goTab(Routes.FILES) },
+                  onSeeAllFiles = { goTab(Routes.FILES) },
+                  onDocumentClick = { docId -> navController.navigate(Routes.detail(docId)) },
+                  modifier = Modifier.widthIn(max = 780.dp),
+                )
+              }
+            }
+
+            composable(Routes.FILES) {
               Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 LibraryScreen(
                   documents = documents,
@@ -314,29 +320,72 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                   totalPageCount = totalPages,
                   onScanClick = { navController.navigate(Routes.camera("scan")) },
                   onImportImagesClick = {
-                    importImagesLauncher.launch(
-                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
+                    importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
                   onImportPdfClick = { importPdfLauncher.launch(arrayOf("application/pdf")) },
-                  onIdCardClick = {
-                    navController.navigate(Routes.ID_CARD) {
-                      popUpTo(Routes.LIBRARY) { saveState = true }
-                      launchSingleTop = true
-                      restoreState = true
-                    }
-                  },
+                  onIdCardClick = { navController.navigate(Routes.ID_CARD) },
                   onDocumentClick = { docId -> navController.navigate(Routes.detail(docId)) },
                   onToggleFavorite = viewModel::toggleFavorite,
                   onDeleteDocument = { viewModel.deleteDocument(it) },
-                  onPrivacyClick = { navController.navigate(Routes.PRIVACY) },
-                  modifier = Modifier.widthIn(max = 840.dp),
+                  onPrivacyClick = { goTab(Routes.SETTINGS) },
+                  modifier = Modifier.widthIn(max = 840.dp).padding(bottom = 84.dp),
                 )
               }
             }
 
-            composable(Routes.ID_CARD) {
+            composable(Routes.TOOLS) {
               Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                ToolsHubScreen(
+                  documents = documents,
+                  onInspectExternalPdf = { inspectPdfLauncher.launch(arrayOf("application/pdf")) },
+                  onMergeDocuments = { ids -> viewModel.mergeDocumentsToPdf(context, ids, share = true) },
+                  onSplitDocument = { id, s, e -> viewModel.splitDocumentPdf(id, s, e) },
+                  onExportPdfWithOptions = { docId, opts, pwd ->
+                    viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, share = true)
+                  },
+                  onExportPdfToImages = viewModel::exportPdfToImages,
+                  onOpenOcrExport = { docId -> navController.navigate(Routes.ocr(docId)) },
+                  onOpenDocument = { docId -> navController.navigate(Routes.detail(docId)) },
+                  onOpenCropDoc = { docId ->
+                    scope.launch {
+                      val firstPage = viewModel.repository.getPages(docId).firstOrNull()
+                      if (firstPage != null) navController.navigate(Routes.crop(firstPage.id))
+                      else navController.navigate(Routes.detail(docId))
+                    }
+                  },
+                  onOpenAnnotateDoc = { docId ->
+                    scope.launch {
+                      val firstPage = viewModel.repository.getPages(docId).firstOrNull()
+                      if (firstPage != null) navController.navigate(Routes.annotate(docId, firstPage.id))
+                      else navController.navigate(Routes.detail(docId))
+                    }
+                  },
+                  onOpenPrintDoc = { docId -> navController.navigate(Routes.print(docId)) },
+                  onOpenIdCard = { navController.navigate(Routes.ID_CARD) },
+                  onOpenQrReader = { navController.navigate(Routes.QR) },
+                  onImportImages = {
+                    importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                  },
+                  modifier = Modifier.widthIn(max = 760.dp),
+                )
+              }
+            }
+
+            composable(Routes.SETTINGS) {
+              PrivacyAuditScreen(
+                storageStats = storageStats,
+                recentJobs = recentJobs,
+                darkThemeEnabled = darkTheme,
+                autoDetectEnabled = autoDetect,
+                onToggleDarkTheme = viewModel::setDarkTheme,
+                onToggleAutoDetect = viewModel::setAutoDetect,
+                onCleanTempCache = viewModel::clearTempCaches,
+                onBack = { goTab(Routes.HOME) },
+              )
+            }
+
+            composable(Routes.ID_CARD) {
+              Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars), contentAlignment = Alignment.TopCenter) {
                 IdCardStudioScreen(
                   session = activeIdSession,
                   onCaptureFront = { navController.navigate(Routes.camera("id_front")) },
@@ -359,33 +408,10 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
               }
             }
 
-            composable(Routes.TOOLS) {
-              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                ToolsHubScreen(
-                  documents = documents,
-                  onInspectExternalPdf = { inspectPdfLauncher.launch(arrayOf("application/pdf")) },
-                  onMergeDocuments = { ids -> viewModel.mergeDocumentsToPdf(context, ids, share = true) },
-                  onExportPdfWithOptions = { docId, opts ->
-                    viewModel.exportDocumentPdf(context, docId, options = opts, share = true)
-                  },
-                  onExportPdfToImages = viewModel::exportPdfToImages,
-                  onOpenOcrExport = { docId -> navController.navigate(Routes.ocr(docId)) },
-                  onOpenPrivacyAudit = { navController.navigate(Routes.PRIVACY) },
-                  modifier = Modifier.widthIn(max = 760.dp),
-                )
-              }
-            }
-
-            composable(Routes.PRIVACY) {
-              PrivacyAuditScreen(
-                storageStats = storageStats,
-                recentJobs = recentJobs,
-                darkThemeEnabled = darkTheme,
-                autoDetectEnabled = autoDetect,
-                onToggleDarkTheme = viewModel::setDarkTheme,
-                onToggleAutoDetect = viewModel::setAutoDetect,
-                onCleanTempCache = viewModel::clearTempCaches,
+            composable(Routes.QR) {
+              QrReaderScreen(
                 onBack = { navController.popBackStack() },
+                onCopied = { scope.launch { snackbarHostState.showSnackbar("Copied QR code text") } },
               )
             }
 
@@ -420,7 +446,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                       navController.popBackStack()
                     }
                     else -> {
-                      viewModel.onImageCaptured(file) { docId, pageId ->
+                      viewModel.onImageCaptured(file) { _, pageId ->
                         navController.navigate(Routes.crop(pageId)) {
                           popUpTo(Routes.camera(target)) { inclusive = true }
                         }
@@ -456,6 +482,16 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                     }
                   }
                 },
+                onGoToFilter = {
+                  navController.navigate(Routes.enhance(pageId)) {
+                    popUpTo(Routes.crop(pageId)) { inclusive = true }
+                  }
+                },
+                onRetake = { navController.navigate(Routes.camera("scan")) },
+                onDelete = {
+                  viewModel.deletePage(pageId)
+                  navController.popBackStack()
+                },
                 onBack = { navController.popBackStack() },
               )
             }
@@ -468,11 +504,17 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
               EnhanceScreen(
                 pageId = pageId,
                 previewEnhancement = viewModel::previewEnhancement,
-                onSave = { filter, profile ->
-                  viewModel.saveEnhancement(pageId, filter, profile) {
+                onSave = { filter, profile, paperColor, applyAll ->
+                  viewModel.saveEnhancement(pageId, filter, profile, paperColor, applyAll) {
                     navController.popBackStack()
                   }
                 },
+                onGoToCrop = {
+                  navController.navigate(Routes.crop(pageId)) {
+                    popUpTo(Routes.enhance(pageId)) { inclusive = true }
+                  }
+                },
+                onRotate = { viewModel.rotatePage(pageId, 90) },
                 onBack = { navController.popBackStack() },
               )
             }
@@ -500,14 +542,37 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onRotatePage = { pageId -> viewModel.rotatePage(pageId, 90) },
                 onMovePage = { pageId, dir -> viewModel.movePage(docId, pageId, dir) },
                 onDeletePage = viewModel::deletePage,
-                onExportPdf = { viewModel.exportDocumentPdf(context, docId, share = false, print = false) },
-                onSharePdf = { viewModel.exportDocumentPdf(context, docId, share = true, print = false) },
-                onPrintPdf = { viewModel.exportDocumentPdf(context, docId, share = false, print = true) },
+                onExportPdf = { opts, pwd, share, wa ->
+                  viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, share = share, shareToWhatsApp = wa)
+                },
+                onExportImages = { viewModel.exportPdfToImages(docId) },
+                onExportDocx = { viewModel.exportTranscript(docId, "DOCX", share = true) },
+                onPrintStudio = { navController.navigate(Routes.print(docId)) },
                 onInspectPdf = {
                   viewModel.inspectDocumentPdf(docId) { inspection ->
                     inspectionDialogData = inspection
                   }
                 },
+              )
+            }
+
+            composable(
+              route = Routes.PRINT,
+              arguments = listOf(navArgument("docId") { type = NavType.StringType }),
+            ) { entry ->
+              val docId = entry.arguments?.getString("docId") ?: return@composable
+              val doc by viewModel.repository.observeDocument(docId)
+                .collectAsStateWithLifecycle(initialValue = null)
+              val pages by viewModel.repository.observePages(docId)
+                .collectAsStateWithLifecycle(initialValue = emptyList())
+
+              PrintStudioScreen(
+                document = doc,
+                pages = pages,
+                onPrintNow = { opts ->
+                  viewModel.exportDocumentPdf(context, docId, options = opts, print = true)
+                },
+                onBack = { navController.popBackStack() },
               )
             }
 
@@ -553,6 +618,17 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
               )
             }
           }
+
+          // Floating Bottom Nav Bar with Raised Center Orange Camera FAB (Screenshots 1 & 2!)
+          if (!useRail && showChrome) {
+            BottomNavWithCenterScan(
+              tabs = tabs,
+              currentRoute = currentRoute,
+              onSelectTab = { goTab(it) },
+              onScanClick = { navController.navigate(Routes.camera("scan")) },
+              modifier = Modifier.align(Alignment.BottomCenter),
+            )
+          }
         }
       }
     }
@@ -565,5 +641,103 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
         onDismiss = { inspectionDialogData = null },
       )
     }
+  }
+}
+
+@Composable
+private fun BottomNavWithCenterScan(
+  tabs: List<BottomTabDef>,
+  currentRoute: String?,
+  onSelectTab: (String) -> Unit,
+  onScanClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier
+      .fillMaxWidth()
+      .background(Color.Transparent),
+  ) {
+    Surface(
+      color = ObsidianNav,
+      tonalElevation = 8.dp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .align(Alignment.BottomCenter),
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .windowInsetsPadding(WindowInsets.navigationBars)
+          .height(66.dp)
+          .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.SpaceAround,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        tabs.take(2).forEach { tab ->
+          BottomTabItem(tab, currentRoute == tab.route, { onSelectTab(tab.route) }, Modifier.weight(1f))
+        }
+        // Gap for center raised Camera button
+        Spacer(modifier = Modifier.width(68.dp))
+        tabs.drop(2).forEach { tab ->
+          BottomTabItem(tab, currentRoute == tab.route, { onSelectTab(tab.route) }, Modifier.weight(1f))
+        }
+      }
+    }
+
+    // Raised vivid orange rounded-square Camera FAB
+    Box(
+      modifier = Modifier
+        .align(Alignment.TopCenter)
+        .offset(y = (-24).dp)
+        .size(62.dp)
+        .shadow(10.dp, RoundedCornerShape(20.dp))
+        .clip(RoundedCornerShape(20.dp))
+        .background(
+          Brush.linearGradient(listOf(OrangeGradientStart, OrangeGradientEnd))
+        )
+        .clickable(onClick = onScanClick)
+        .testTag("nav_center_scan_fab"),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.CameraAlt,
+        contentDescription = stringResource(R.string.nav_scan),
+        tint = Color.White,
+        modifier = Modifier.size(30.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun BottomTabItem(
+  tab: BottomTabDef,
+  selected: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val tint = if (selected) OrangePrimary else MaterialTheme.colorScheme.onSurfaceVariant
+  Column(
+    modifier = modifier
+      .clip(RoundedCornerShape(12.dp))
+      .clickable(onClick = onClick)
+      .padding(vertical = 6.dp)
+      .testTag(tab.testTag),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(2.dp),
+  ) {
+    Icon(
+      imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+      contentDescription = stringResource(tab.labelRes),
+      tint = tint,
+      modifier = Modifier.size(24.dp),
+    )
+    Text(
+      text = stringResource(tab.labelRes),
+      style = MaterialTheme.typography.labelSmall,
+      fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+      color = tint,
+      maxLines = 1,
+    )
   }
 }
