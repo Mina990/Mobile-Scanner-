@@ -262,7 +262,7 @@ class MainViewModel(
       val ok = runBusy("Correcting perspective…") {
         val page = repository.getPage(pageId) ?: error("Page not found")
         val totalRot = ((page.rotationDegrees + rotationDegrees) % 360 + 360) % 360
-        val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2200)
+        val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 3200)
           ?: error("Unable to read original image")
         val oriented = rotateBitmapIfNeeded(rawOrig, totalRot)
         val rectified = withContext(Dispatchers.Default) {
@@ -272,7 +272,7 @@ class MainViewModel(
         if (totalRot != page.rotationDegrees) {
           repository.rotatePage(pageId, rotationDegrees)
         }
-        val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.NATURAL)
+        val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.ORIGINAL)
         val profile = runCatching { EnhanceProfile.valueOf(page.enhanceProfile) }.getOrDefault(EnhanceProfile.DOCUMENT)
         repository.saveProcessedPage(pageId, rectified, filter, profile, JsonCodec.encodeQuad(quad))
         rectified.recycle()
@@ -312,7 +312,7 @@ class MainViewModel(
         val anchor = repository.getPage(pageId) ?: error("Page not found")
         val targets = if (applyToAll) repository.getPages(anchor.documentId) else listOf(anchor)
         for (page in targets) {
-          val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2000) ?: continue
+          val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 3000) ?: continue
           val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
           val quad = JsonCodec.decodeQuad(page.cropJson)
           val base = withContext(Dispatchers.Default) {
@@ -417,7 +417,7 @@ class MainViewModel(
     viewModelScope.launch {
       val updated = runBusy(if (isFront) "Saving Front side…" else "Saving Back side…") {
         val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
-        val rawOrig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 1800)
+        val rawOrig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 2600)
           ?: error("Could not decode ID card capture")
         val orig = rotateBitmapIfNeeded(rawOrig, rotationDegrees)
         val targetRatio = session.customWidthMm / session.customHeightMm.coerceAtLeast(1.0)
@@ -586,9 +586,9 @@ class MainViewModel(
           val pages = repository.getPages(documentId)
           if (pages.isEmpty()) error("Document has no pages")
           val maxDim = when {
-            options.jpegQuality >= 88 -> 1900
-            options.jpegQuality >= 70 -> 1300
-            else -> 950
+            options.jpegQuality >= 88 -> 2800
+            options.jpegQuality >= 70 -> 1700
+            else -> 1100
           }
           val imgs = pages.mapNotNull { p ->
             val hasProcessed = p.processedPath?.let { File(it).exists() } == true

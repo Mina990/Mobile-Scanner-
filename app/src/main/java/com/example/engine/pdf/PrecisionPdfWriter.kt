@@ -39,7 +39,7 @@ object PrecisionPdfWriter {
     val watermarkText: String? = null,
     val headerText: String? = null,
     val footerText: String? = null,
-    val jpegQuality: Int = 90,
+    val jpegQuality: Int = 95,
   )
 
   /**
@@ -372,7 +372,7 @@ object PrecisionPdfWriter {
       } else bitmap
 
       val baos = ByteArrayOutputStream()
-      flattened.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 98), baos)
+      flattened.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 100), baos)
       if (flattened !== bitmap) flattened.recycle()
       val jpegBytes = baos.toByteArray()
 

@@ -72,11 +72,11 @@ class DocumentRepository(
     val origFile = File(storage.originalsDir(docId), "$pageId.jpg")
     sourceFile.copyTo(origFile, overwrite = true)
 
-    val bitmap = storage.decodeSampledBitmap(origFile.absolutePath, 2200)
+    val bitmap = storage.decodeSampledBitmap(origFile.absolutePath, 3000)
     val thumbFile = File(storage.previewsDir(docId), "${pageId}_thumb.jpg")
     if (bitmap != null) {
       val thumb = scaleToMax(bitmap, 420)
-      storage.saveBitmapJpeg(thumb, thumbFile, 82)
+      storage.saveBitmapJpeg(thumb, thumbFile, 84)
       if (thumb !== bitmap) thumb.recycle()
     }
     val hash = storage.sha256Of(origFile)
@@ -103,7 +103,7 @@ class DocumentRepository(
         originalPath = origFile.absolutePath,
         processedPath = null,
         thumbnailPath = thumbFile.absolutePath.takeIf { thumbFile.exists() },
-        filterType = FilterType.NATURAL.name,
+        filterType = FilterType.ORIGINAL.name,
         enhanceProfile = enhanceProfile.name,
         createdAt = now,
       )
@@ -149,11 +149,11 @@ class DocumentRepository(
         val pageId = UUID.randomUUID().toString()
         val origFile = File(storage.originalsDir(docId), "$pageId.jpg")
         storage.copyUriToFile(uri, origFile)
-        val bitmap = storage.decodeSampledBitmap(origFile.absolutePath, 2200)
+        val bitmap = storage.decodeSampledBitmap(origFile.absolutePath, 3000)
         val thumbFile = File(storage.previewsDir(docId), "${pageId}_thumb.jpg")
         if (bitmap != null) {
           val thumb = scaleToMax(bitmap, 420)
-          storage.saveBitmapJpeg(thumb, thumbFile, 82)
+          storage.saveBitmapJpeg(thumb, thumbFile, 84)
           if (thumb !== bitmap) thumb.recycle()
         }
         if (idx == 0 && thumbFile.exists()) coverThumb = thumbFile.absolutePath
@@ -167,7 +167,7 @@ class DocumentRepository(
             originalPath = origFile.absolutePath,
             processedPath = null,
             thumbnailPath = thumbFile.absolutePath.takeIf { thumbFile.exists() },
-            filterType = FilterType.NATURAL.name,
+            filterType = FilterType.ORIGINAL.name,
             enhanceProfile = EnhanceProfile.DOCUMENT.name,
             createdAt = now + idx,
           )
@@ -240,7 +240,7 @@ class DocumentRepository(
   ) = withContext(Dispatchers.IO) {
     val page = pageDao.getPageById(pageId) ?: return@withContext
     val outFile = File(storage.processedDir(page.documentId), "${pageId}_proc.jpg")
-    storage.saveBitmapJpeg(bitmap, outFile, 92)
+    storage.saveBitmapJpeg(bitmap, outFile, 97)
     val thumbFile = File(storage.previewsDir(page.documentId), "${pageId}_thumb.jpg")
     val thumb = scaleToMax(bitmap, 420)
     storage.saveBitmapJpeg(thumb, thumbFile, 82)
@@ -405,7 +405,7 @@ class DocumentRepository(
     }
     val rect = File(dir, "${side}_rect.jpg")
     if (rectifiedBitmap != null) {
-      storage.saveBitmapJpeg(rectifiedBitmap, rect, 94)
+      storage.saveBitmapJpeg(rectifiedBitmap, rect, 98)
     } else if (!rect.exists() && orig.exists()) {
       orig.copyTo(rect, overwrite = true)
     }

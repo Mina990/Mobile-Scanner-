@@ -53,7 +53,7 @@ data class PageEntity(
   val originalPath: String,        // Immutable original captured/imported file
   val processedPath: String?,      // Cropped + enhanced derivative
   val thumbnailPath: String?,
-  val filterType: String = "NATURAL",
+  val filterType: String = "ORIGINAL",
   val enhanceProfile: String = "DOCUMENT",
   val cropJson: String? = null,
   val annotationsJson: String? = null,

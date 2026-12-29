@@ -7,7 +7,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +48,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,7 +100,8 @@ fun CropEditorScreen(
 
   val scope = rememberCoroutineScope()
   val density = LocalDensity.current
-  val grabRadiusPx = remember(density) { with(density) { 48.dp.toPx() } }
+  val grabRadiusPx = remember(density) { with(density) { 56.dp.toPx() } }
+  val edgeGrabRadiusPx = remember(density) { with(density) { 28.dp.toPx() } }
 
   var bitmap by remember { mutableStateOf<Bitmap?>(null) }
   var quad by remember { mutableStateOf(defaultInsetQuad(detectionMode, 1f, 1f)) }
@@ -237,32 +241,89 @@ fun CropEditorScreen(
         )
 
         val imgBmp = remember(bmp) { bmp.asImageBitmap() }
+        val currentQuad by rememberUpdatedState(quad)
+        val currentRect by rememberUpdatedState(imgRect)
 
         Canvas(
           modifier = Modifier
             .fillMaxSize()
-            .pointerInput(quad, boxSize, bmp, grabRadiusPx) {
-              detectDragGestures(
-                onDragStart = { start ->
-                  val pts = quad.asList().map { Offset(left + it.x * dw, top + it.y * dh) }
-                  val nearest = pts.indices.minByOrNull { hypot(pts[it].x - start.x, pts[it].y - start.y) } ?: -1
-                  draggingIndex = if (nearest >= 0 && hypot(pts[nearest].x - start.x, pts[nearest].y - start.y) < grabRadiusPx) {
-                    nearest
-                  } else -1
-                },
-                onDragEnd = { draggingIndex = -1 },
-                onDragCancel = { draggingIndex = -1 },
-                onDrag = { change, _ ->
-                  if (draggingIndex in 0..3 && dw > 1f && dh > 1f) {
-                    change.consume()
-                    val nx = ((change.position.x - left) / dw).coerceIn(0.004f, 0.996f)
-                    val ny = ((change.position.y - top) / dh).coerceIn(0.004f, 0.996f)
-                    val list = quad.asList().toMutableList()
-                    list[draggingIndex] = NormPoint(nx, ny)
-                    quad = DocumentQuad.fromList(list)
+            .pointerInput(bmp, grabRadiusPx, edgeGrabRadiusPx) {
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val r = currentRect
+                val l = r[0]; val t = r[1]; val w = r[2]; val h = r[3]
+                if (w <= 1f || h <= 1f) return@awaitEachGesture
+
+                val startList = currentQuad.asList()
+                val screenPts = startList.map { Offset(l + it.x * w, t + it.y * h) }
+
+                // 1. Check nearest corner first (generous 56dp grab radius)
+                var bestCorner = -1
+                var bestCornerDist = Float.MAX_VALUE
+                for (i in 0..3) {
+                  val d = hypot(screenPts[i].x - down.position.x, screenPts[i].y - down.position.y)
+                  if (d < bestCornerDist) {
+                    bestCornerDist = d
+                    bestCorner = i
                   }
-                },
-              )
+                }
+
+                if (bestCorner >= 0 && bestCornerDist <= grabRadiusPx) {
+                  // Record exact offset between corner center and finger touchdown -> ZERO jump!
+                  val grabOffset = Offset(
+                    screenPts[bestCorner].x - down.position.x,
+                    screenPts[bestCorner].y - down.position.y,
+                  )
+                  draggingIndex = bestCorner
+                  down.consume()
+
+                  drag(down.id) { change ->
+                    change.consume()
+                    val targetX = change.position.x + grabOffset.x
+                    val targetY = change.position.y + grabOffset.y
+                    val nx = ((targetX - l) / w).coerceIn(0.004f, 0.996f)
+                    val ny = ((targetY - t) / h).coerceIn(0.004f, 0.996f)
+                    val updated = currentQuad.asList().toMutableList()
+                    updated[bestCorner] = NormPoint(nx, ny)
+                    quad = DocumentQuad.fromList(updated)
+                  }
+                  draggingIndex = -1
+                } else {
+                  // 2. Check nearest edge midpoint -> slide whole side smoothly!
+                  var bestEdge = -1
+                  var bestEdgeDist = Float.MAX_VALUE
+                  for (i in 0..3) {
+                    val a = screenPts[i]
+                    val b = screenPts[(i + 1) % 4]
+                    val d = pointToSegmentDistance(down.position, a, b)
+                    if (d < bestEdgeDist) {
+                      bestEdgeDist = d
+                      bestEdge = i
+                    }
+                  }
+                  if (bestEdge >= 0 && bestEdgeDist <= edgeGrabRadiusPx) {
+                    val anchorPos = down.position
+                    val pA0 = startList[bestEdge]
+                    val pB0 = startList[(bestEdge + 1) % 4]
+                    down.consume()
+                    drag(down.id) { change ->
+                      change.consume()
+                      val dxNorm = (change.position.x - anchorPos.x) / w
+                      val dyNorm = (change.position.y - anchorPos.y) / h
+                      val updated = currentQuad.asList().toMutableList()
+                      updated[bestEdge] = NormPoint(
+                        (pA0.x + dxNorm).coerceIn(0.004f, 0.996f),
+                        (pA0.y + dyNorm).coerceIn(0.004f, 0.996f),
+                      )
+                      updated[(bestEdge + 1) % 4] = NormPoint(
+                        (pB0.x + dxNorm).coerceIn(0.004f, 0.996f),
+                        (pB0.y + dyNorm).coerceIn(0.004f, 0.996f),
+                      )
+                      quad = DocumentQuad.fromList(updated)
+                    }
+                  }
+                }
+              }
             },
         ) {
           val pts = quad.asList().map { Offset(left + it.x * dw, top + it.y * dh) }
@@ -415,6 +476,15 @@ fun CropEditorScreen(
       onDelete = onDelete ?: onBack,
     )
   }
+}
+
+private fun pointToSegmentDistance(p: Offset, a: Offset, b: Offset): Float {
+  val vx = b.x - a.x
+  val vy = b.y - a.y
+  val lenSq = vx * vx + vy * vy
+  if (lenSq < 1e-4f) return hypot(p.x - a.x, p.y - a.y)
+  val t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq).coerceIn(0f, 1f)
+  return hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy))
 }
 
 private fun defaultInsetQuad(

@@ -78,7 +78,7 @@ fun EnhanceScreen(
   BackHandler(onBack = onBack)
 
   var profile by remember { mutableStateOf(EnhanceProfile.DOCUMENT) }
-  var selectedFilter by remember { mutableStateOf(FilterType.MAGIC_COLOR) }
+  var selectedFilter by remember { mutableStateOf(FilterType.ORIGINAL) }
   var paperColor by remember { mutableFloatStateOf(0.55f) }
   var applyToAll by remember { mutableStateOf(false) }
 

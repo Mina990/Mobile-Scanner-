@@ -30,19 +30,19 @@ data class DocumentQuad(
 }
 
 enum class FilterType(val displayName: String, val description: String) {
+  ORIGINAL("Original", "Unmodified captured image"),
   NATURAL("Natural", "Gentle balanced contrast"),
   MAGIC_COLOR("Magic color", "Balanced lighting with color protection"),
   BLACK_WHITE("B&W", "Adaptive Gaussian threshold (documents)"),
   GRAYSCALE("Grayscale", "Tonal luminance preservation"),
   SHARP_TEXT("Sharp text", "Crisp text edges without halos"),
   INK_SAVER("Ink saver", "Lighter background to reduce toner"),
-  ORIGINAL("Original", "Unmodified captured image"),
 }
 
 enum class EnhanceProfile(val displayName: String, val defaultFilter: FilterType) {
-  DOCUMENT("Document", FilterType.MAGIC_COLOR),
-  ID_CARD("ID Card", FilterType.NATURAL),
-  PHOTO("Photo", FilterType.NATURAL),
+  DOCUMENT("Document", FilterType.ORIGINAL),
+  ID_CARD("ID Card", FilterType.ORIGINAL),
+  PHOTO("Photo", FilterType.ORIGINAL),
 }
 
 enum class SourceType {

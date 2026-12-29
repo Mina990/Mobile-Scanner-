@@ -125,7 +125,7 @@ object DocumentEdgeDetector {
   }
 
   private fun detectWithOpenCv(bitmap: Bitmap, mode: DetectionMode): DetectionResult? {
-    val maxSide = 600.0
+    val maxSide = 760.0
     val scale = maxSide / max(bitmap.width, bitmap.height).coerceAtLeast(1)
     val w = (bitmap.width * scale).toInt().coerceAtLeast(64)
     val h = (bitmap.height * scale).toInt().coerceAtLeast(64)
@@ -136,6 +136,7 @@ object DocumentEdgeDetector {
     val lab = Mat()
     val hsv = Mat()
     val gray = Mat()
+    val median = Mat()
     val denoised = Mat()
     val gradMag = Mat()
 
@@ -146,8 +147,10 @@ object DocumentEdgeDetector {
       Imgproc.cvtColor(rgb, hsv, Imgproc.COLOR_RGB2HSV)
       Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
 
-      // Smooth interior textures (wood grain, fabric weave, print halftones) while preserving document edges
-      Imgproc.GaussianBlur(gray, denoised, Size(5.0, 5.0), 0.0)
+      // Median blur suppresses printed text, halftones, and cloth weave while keeping paper edges razor sharp!
+      Imgproc.medianBlur(gray, median, 5)
+      Imgproc.GaussianBlur(median, denoised, Size(3.0, 3.0), 0.0)
+      median.release()
       buildNormalizedGradientMap(denoised, gradMag)
 
       // Extract raw byte arrays once for ultra-fast perimeter edge scoring in Kotlin
@@ -184,23 +187,25 @@ object DocumentEdgeDetector {
           labMask.release()
         }
 
-        // Strategy 2: HSV bright low-saturation paper mask (excellent for white/cream paper on colored cloth)
+        // Strategy 2: HSV bright low-saturation paper mask (daylight AND warm-indoor lighting!)
         val hsvPaper = Mat()
         try {
-          Core.inRange(hsv, Scalar(0.0, 0.0, 120.0), Scalar(180.0, 82.0, 255.0), hsvPaper)
-          Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_CLOSE, kLarge)
-          Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_OPEN, kMed)
-          collectCandidates(
-            binary = hsvPaper,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "hsv_paper",
-            candidates = candidates,
-          )
+          for ((sMax, vMin) in listOf(74.0 to 132.0, 108.0 to 100.0)) {
+            Core.inRange(hsv, Scalar(0.0, 0.0, vMin), Scalar(180.0, sMax, 255.0), hsvPaper)
+            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_CLOSE, kLarge)
+            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_OPEN, kMed)
+            collectCandidates(
+              binary = hsvPaper,
+              gradData = gradData,
+              labData = labData,
+              w = w, h = h,
+              imageArea = imageArea,
+              minAreaRatio = minAreaRatio,
+              mode = mode,
+              strategy = "hsv_paper",
+              candidates = candidates,
+            )
+          }
         } finally {
           hsvPaper.release()
         }
@@ -317,25 +322,37 @@ object DocumentEdgeDetector {
         } finally {
           colorEdges.release()
         }
+        // Strategy 7: HoughLinesP dominant straight-border detector (recovers occluded/shadowed paper corners!)
+        val houghQuad = detectQuadViaHoughLines(denoised, w, h)
+        if (houghQuad != null && isValidConvexQuad(houghQuad)) {
+          scoreQuad(houghQuad, gradData, labData, w, h, mode, "hough_lines")?.let {
+            candidates.add(it)
+          }
+        }
       } finally {
         kLarge.release(); kMed.release(); kSmall.release(); kTiny.release()
       }
 
       val best = candidates.maxByOrNull { it.score } ?: return null
       // Minimum quality gate so we never lie with a junk rectangle on blank walls
-      val minScore = if (mode == DetectionMode.ID_CARD) 0.36 else 0.38
-      if (best.score < minScore || best.edgeSupport < 0.14 || !isValidConvexQuad(best.quad)) {
+      val minScore = if (mode == DetectionMode.ID_CARD) 0.35 else 0.36
+      if (best.score < minScore || best.edgeSupport < 0.13 || !isValidConvexQuad(best.quad)) {
         Log.d(TAG, "No confident quad (best=${best.strategy}, score=${best.score}, edge=${best.edgeSupport})")
         return null
       }
 
-      // Refine corners perpendicular to each side along the real gradient map
-      val refined = refineQuadWithGradients(best.quad, gradData, w, h)
-      val finalQuad = if (refined != null && isValidConvexQuad(refined)) {
-        val refScore = scoreQuad(refined, gradData, labData, w, h, mode, best.strategy)
-        if (refScore != null && refScore.edgeSupport >= best.edgeSupport - 0.02) refined else best.quad
-      } else {
-        best.quad
+      // 2-pass coarse-to-fine corner snapping along real Sobel gradient ridges
+      var finalQuad = best.quad
+      var currentSupport = best.edgeSupport
+      for (searchFrac in doubleArrayOf(0.055, 0.022)) {
+        val refined = refineQuadWithGradients(finalQuad, gradData, w, h, searchFrac)
+        if (refined != null && isValidConvexQuad(refined)) {
+          val refScore = scoreQuad(refined, gradData, labData, w, h, mode, best.strategy)
+          if (refScore != null && refScore.edgeSupport >= currentSupport - 0.015) {
+            finalQuad = refined
+            currentSupport = refScore.edgeSupport
+          }
+        }
       }
 
       val confidence = ((best.score - 0.20) / 0.70).toFloat().coerceIn(0.1f, 0.99f)
@@ -813,6 +830,64 @@ object DocumentEdgeDetector {
   }
 
   /**
+   * Recovers a document quad from dominant straight Canny segments using HoughLinesP.
+   * Clusters segments into near-horizontal (top/bottom) and near-vertical (left/right) outer borders.
+   */
+  private fun detectQuadViaHoughLines(denoised: Mat, w: Int, h: Int): DocumentQuad? {
+    val edges = Mat()
+    val lines = Mat()
+    return try {
+      val med = approximateMedian(denoised)
+      val low = (med * 0.50).coerceIn(20.0, 95.0)
+      val high = (med * 1.25).coerceIn(60.0, 200.0)
+      Imgproc.Canny(denoised, edges, low, high)
+      val minLineLen = min(w, h) * 0.22
+      Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180.0, 55, minLineLen, 28.0)
+      if (lines.rows() < 4) return null
+
+      val horiz = mutableListOf<EdgeSegment>()
+      val vert = mutableListOf<EdgeSegment>()
+      for (i in 0 until lines.rows()) {
+        val data = lines.get(i, 0) ?: continue
+        if (data.size < 4) continue
+        val p1 = Point(data[0], data[1])
+        val p2 = Point(data[2], data[3])
+        val len = hypot(p2.x - p1.x, p2.y - p1.y)
+        if (len < minLineLen) continue
+        val dx = (p2.x - p1.x) / len
+        val dy = (p2.y - p1.y) / len
+        val seg = EdgeSegment(p1, p2, len, dx, dy)
+        if (abs(dx) > 0.78) horiz.add(seg)
+        else if (abs(dy) > 0.78) vert.add(seg)
+      }
+      if (horiz.size < 2 || vert.size < 2) return null
+
+      val top = horiz.filter { ((it.p1.y + it.p2.y) * 0.5) < h * 0.45 }.maxByOrNull { it.length } ?: return null
+      val bottom = horiz.filter { ((it.p1.y + it.p2.y) * 0.5) > h * 0.55 }.maxByOrNull { it.length } ?: return null
+      val left = vert.filter { ((it.p1.x + it.p2.x) * 0.5) < w * 0.45 }.maxByOrNull { it.length } ?: return null
+      val right = vert.filter { ((it.p1.x + it.p2.x) * 0.5) > w * 0.55 }.maxByOrNull { it.length } ?: return null
+
+      val tl = intersectLines(top, left) ?: return null
+      val tr = intersectLines(top, right) ?: return null
+      val br = intersectLines(bottom, right) ?: return null
+      val bl = intersectLines(bottom, left) ?: return null
+
+      val norm = listOf(tl, tr, br, bl).map {
+        NormPoint(
+          (it.x / (w - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+          (it.y / (h - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+        )
+      }
+      orderCornersAroundCentroid(norm)
+    } catch (_: Throwable) {
+      null
+    } finally {
+      edges.release()
+      lines.release()
+    }
+  }
+
+  /**
    * Nudges each of the 4 quad sides onto the strongest nearby Sobel gradient ridge and re-intersects corners.
    */
   private fun refineQuadWithGradients(
@@ -820,9 +895,10 @@ object DocumentEdgeDetector {
     gradData: FloatArray,
     w: Int,
     h: Int,
+    searchFraction: Double = 0.036,
   ): DocumentQuad? {
     val pts = quad.asList().map { Point((it.x * (w - 1)).toDouble(), (it.y * (h - 1)).toDouble()) }
-    val searchPx = max(4, min(w, h) / 28)
+    val searchPx = max(4, (min(w, h) * searchFraction).toInt())
     val fittedLines = ArrayList<EdgeSegment>(4)
 
     for (s in 0 until 4) {
@@ -1170,7 +1246,7 @@ object DocumentEdgeDetector {
       outW = baseW
       outH = (baseW / forcedAspectRatio).toInt().coerceAtLeast(64)
     } else {
-      val scaleCap = if (max(rawW, rawH) > 2200.0) 2200.0 / max(rawW, rawH) else 1.0
+      val scaleCap = if (max(rawW, rawH) > 3200.0) 3200.0 / max(rawW, rawH) else 1.0
       outW = (rawW * scaleCap).toInt().coerceAtLeast(64)
       outH = (rawH * scaleCap).toInt().coerceAtLeast(64)
     }
@@ -1194,7 +1270,7 @@ object DocumentEdgeDetector {
             dstMat,
             homography,
             Size(outW.toDouble(), outH.toDouble()),
-            Imgproc.INTER_CUBIC,
+            Imgproc.INTER_LANCZOS4,
             Core.BORDER_REPLICATE,
           )
           val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
