@@ -110,6 +110,7 @@ private object Routes {
   const val QR = "qr"
   const val CAMERA = "camera/{target}"
   const val CROP = "crop/{pageId}"
+  const val ID_CROP = "id_crop/{side}"
   const val ENHANCE = "enhance/{pageId}"
   const val DETAIL = "detail/{docId}"
   const val PRINT = "print/{docId}"
@@ -118,6 +119,7 @@ private object Routes {
 
   fun camera(target: String) = "camera/$target"
   fun crop(pageId: String) = "crop/$pageId"
+  fun idCrop(side: String) = "id_crop/$side"
   fun enhance(pageId: String) = "enhance/$pageId"
   fun detail(docId: String) = "detail/$docId"
   fun print(docId: String) = "print/$docId"
@@ -199,7 +201,9 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
           viewModel.repository.storage.copyUriToFile(uri, f)
           f
         }
-        viewModel.saveIdCardFace(isFront = isFront, imageFile = temp, quad = null)
+        viewModel.stageIdCardOriginal(isFront = isFront, imageFile = temp) {
+          navController.navigate(Routes.idCrop(if (isFront) "front" else "back"))
+        }
       }
     }
   }
@@ -398,6 +402,8 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                     pendingIdImportSide = false
                     importIdFaceLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
+                  onAdjustFront = { navController.navigate(Routes.idCrop("front")) },
+                  onAdjustBack = { navController.navigate(Routes.idCrop("back")) },
                   onUpdateSettings = viewModel::updateIdCardSettings,
                   onNewSession = viewModel::startNewIdCardSession,
                   onSavePdf = { viewModel.exportIdCardPdf(context, share = false, print = false) },
@@ -426,19 +432,31 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 target.startsWith("add_") -> "Add Page"
                 else -> "Scan Document"
               }
+              val isIdTarget = target == "id_front" || target == "id_back"
               ScanCameraScreen(
                 modeLabel = label,
+                detectionMode = if (isIdTarget) {
+                  com.example.engine.scan.DocumentEdgeDetector.DetectionMode.ID_CARD
+                } else {
+                  com.example.engine.scan.DocumentEdgeDetector.DetectionMode.DOCUMENT
+                },
                 autoDetectEnabled = autoDetect,
                 onToggleAutoDetect = viewModel::setAutoDetect,
-                onCaptured = { file, quad ->
+                onCaptured = { file, _ ->
                   when {
                     target == "id_front" -> {
-                      viewModel.saveIdCardFace(isFront = true, imageFile = file, quad = quad)
-                      navController.popBackStack()
+                      viewModel.stageIdCardOriginal(isFront = true, imageFile = file) {
+                        navController.navigate(Routes.idCrop("front")) {
+                          popUpTo(Routes.camera(target)) { inclusive = true }
+                        }
+                      }
                     }
                     target == "id_back" -> {
-                      viewModel.saveIdCardFace(isFront = false, imageFile = file, quad = quad)
-                      navController.popBackStack()
+                      viewModel.stageIdCardOriginal(isFront = false, imageFile = file) {
+                        navController.navigate(Routes.idCrop("back")) {
+                          popUpTo(Routes.camera(target)) { inclusive = true }
+                        }
+                      }
                     }
                     target.startsWith("add_") -> {
                       val docId = target.removePrefix("add_")
@@ -468,23 +486,59 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
             }
 
             composable(
+              route = Routes.ID_CROP,
+              arguments = listOf(navArgument("side") { type = NavType.StringType }),
+            ) { entry ->
+              val side = entry.arguments?.getString("side") ?: "front"
+              val isFront = side == "front"
+              val origPath = if (isFront) activeIdSession?.frontOriginalPath else activeIdSession?.backOriginalPath
+              CropEditorScreen(
+                pageId = "id_$side",
+                title = if (isFront) "Crop ID • Front" else "Crop ID • Back",
+                pageIndexLabel = "ISO/IEC 7810 ID-1 (85.60 × 53.98 mm)",
+                detectionMode = com.example.engine.scan.DocumentEdgeDetector.DetectionMode.ID_CARD,
+                loadSource = { viewModel.loadIdCardCropSource(isFront) },
+                onApply = { quad, rotDeg ->
+                  val src = origPath?.let { java.io.File(it) }
+                  if (src != null && src.exists()) {
+                    viewModel.saveIdCardFace(isFront = isFront, imageFile = src, quad = quad, rotationDegrees = rotDeg) {
+                      navController.popBackStack()
+                    }
+                  } else {
+                    navController.popBackStack()
+                  }
+                },
+                onRetake = {
+                  navController.navigate(Routes.camera(if (isFront) "id_front" else "id_back")) {
+                    popUpTo(Routes.idCrop(side)) { inclusive = true }
+                  }
+                },
+                onDelete = { navController.popBackStack() },
+                onBack = { navController.popBackStack() },
+              )
+            }
+
+            composable(
               route = Routes.CROP,
               arguments = listOf(navArgument("pageId") { type = NavType.StringType }),
             ) { entry ->
               val pageId = entry.arguments?.getString("pageId") ?: return@composable
               CropEditorScreen(
                 pageId = pageId,
+                detectionMode = com.example.engine.scan.DocumentEdgeDetector.DetectionMode.DOCUMENT,
                 loadSource = viewModel::loadCropSource,
-                onApply = { quad ->
-                  viewModel.applyCropAndPerspective(pageId, quad) {
+                onApply = { quad, rotDeg ->
+                  viewModel.applyCropAndPerspective(pageId, quad, rotDeg) {
                     navController.navigate(Routes.enhance(pageId)) {
                       popUpTo(Routes.crop(pageId)) { inclusive = true }
                     }
                   }
                 },
-                onGoToFilter = {
-                  navController.navigate(Routes.enhance(pageId)) {
-                    popUpTo(Routes.crop(pageId)) { inclusive = true }
+                onGoToFilter = { quad, rotDeg ->
+                  viewModel.applyCropAndPerspective(pageId, quad, rotDeg) {
+                    navController.navigate(Routes.enhance(pageId)) {
+                      popUpTo(Routes.crop(pageId)) { inclusive = true }
+                    }
                   }
                 },
                 onRetake = { navController.navigate(Routes.camera("scan")) },

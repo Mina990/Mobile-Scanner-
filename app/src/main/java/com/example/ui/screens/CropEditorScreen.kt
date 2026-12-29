@@ -12,10 +12,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -47,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -61,18 +61,21 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.core.model.DocumentQuad
+import com.example.core.model.IdCardSpec
 import com.example.core.model.NormPoint
 import com.example.engine.scan.DocumentEdgeDetector
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianNav
 import com.example.ui.theme.OrangePrimary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -80,35 +83,65 @@ import kotlin.math.roundToInt
 @Composable
 fun CropEditorScreen(
   pageId: String,
+  title: String = "Crop page",
   pageIndexLabel: String = "Page 1 of 1",
-  loadSource: suspend (String) -> Pair<Bitmap, DocumentQuad>?,
-  onApply: (DocumentQuad) -> Unit,
-  onGoToFilter: (() -> Unit)? = null,
+  detectionMode: DocumentEdgeDetector.DetectionMode = DocumentEdgeDetector.DetectionMode.DOCUMENT,
+  loadSource: suspend (String) -> Pair<Bitmap, DocumentQuad?>?,
+  onApply: (DocumentQuad, Int) -> Unit,
+  onGoToFilter: ((DocumentQuad, Int) -> Unit)? = null,
   onRetake: (() -> Unit)? = null,
   onDelete: (() -> Unit)? = null,
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
 
+  val scope = rememberCoroutineScope()
+  val density = LocalDensity.current
+  val grabRadiusPx = remember(density) { with(density) { 48.dp.toPx() } }
+
   var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-  var quad by remember { mutableStateOf(DocumentQuad.FULL) }
+  var quad by remember { mutableStateOf(defaultInsetQuad(detectionMode, 1f, 1f)) }
   var boxSize by remember { mutableStateOf(IntSize.Zero) }
   var draggingIndex by remember { mutableIntStateOf(-1) }
   var isDetecting by remember { mutableStateOf(false) }
+  var rotationDeg by remember { mutableIntStateOf(0) }
+  var helperHint by remember { mutableStateOf("Drag the dots to the paper corners") }
+
+  fun runAutoDetect(targetBmp: Bitmap) {
+    isDetecting = true
+    scope.launch {
+      val result = withContext(Dispatchers.Default) {
+        DocumentEdgeDetector.detectQuadOrNull(targetBmp, detectionMode)
+      }
+      if (result != null) {
+        quad = result.quad
+        helperHint = if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
+          "Card borders detected (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
+        } else {
+          "Borders detected (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
+        }
+      } else {
+        val ratio = targetBmp.width.toFloat() / targetBmp.height.coerceAtLeast(1)
+        quad = defaultInsetQuad(detectionMode, ratio, 1f)
+        helperHint = "No clear border found — drag the dots to the corners"
+      }
+      isDetecting = false
+    }
+  }
 
   LaunchedEffect(pageId) {
     val loaded = loadSource(pageId)
     if (loaded != null) {
-      bitmap = loaded.first
-      // Run OpenCV multi-strategy detector cleanly on background thread
-      isDetecting = true
-      val detected = withContext(Dispatchers.Default) {
-        if (loaded.second == DocumentQuad.FULL) {
-          DocumentEdgeDetector.detectQuad(loaded.first)
-        } else loaded.second
+      val bmp = loaded.first
+      bitmap = bmp
+      rotationDeg = 0
+      val savedQuad = loaded.second
+      if (savedQuad != null && savedQuad != DocumentQuad.FULL && DocumentEdgeDetector.isValidConvexQuad(savedQuad)) {
+        quad = savedQuad
+        helperHint = "Drag the dots to refine the corners"
+      } else {
+        runAutoDetect(bmp)
       }
-      quad = detected
-      isDetecting = false
     }
   }
 
@@ -119,8 +152,8 @@ fun CropEditorScreen(
     val m = Matrix().apply { postRotate(degrees) }
     val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
     bitmap = rotated
-    // Transform normalized quad corners along with rotation
-    quad = DocumentQuad.fromList(
+    rotationDeg = ((rotationDeg + degrees.roundToInt()) % 360 + 360) % 360
+    quad = DocumentEdgeDetector.orderCornersAroundCentroid(
       quad.asList().map { pt ->
         if (degrees > 0f) NormPoint(1f - pt.y, pt.x) else NormPoint(pt.y, 1f - pt.x)
       }
@@ -134,7 +167,7 @@ fun CropEditorScreen(
       .statusBarsPadding()
       .navigationBarsPadding(),
   ) {
-    // Top bar matching Screenshot 6
+    // Top bar
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -145,7 +178,7 @@ fun CropEditorScreen(
         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
       }
       Column(modifier = Modifier.weight(1f)) {
-        Text("Crop page", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
         Text(pageIndexLabel, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f))
       }
       IconButton(onClick = {}, enabled = false) {
@@ -155,10 +188,10 @@ fun CropEditorScreen(
         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color.White.copy(alpha = 0.35f))
       }
       Surface(
-        onClick = { onApply(DocumentEdgeDetector.orderCornersAroundCentroid(quad.asList())) },
-        enabled = isValid && bitmap != null,
+        onClick = { onApply(DocumentEdgeDetector.orderCornersAroundCentroid(quad.asList()), rotationDeg) },
+        enabled = isValid && bitmap != null && !isDetecting,
         shape = RoundedCornerShape(14.dp),
-        color = if (isValid && bitmap != null) OrangePrimary else Color.Gray.copy(alpha = 0.4f),
+        color = if (isValid && bitmap != null && !isDetecting) OrangePrimary else Color.Gray.copy(alpha = 0.4f),
         modifier = Modifier
           .size(48.dp)
           .testTag("crop_apply_button"),
@@ -208,12 +241,12 @@ fun CropEditorScreen(
         Canvas(
           modifier = Modifier
             .fillMaxSize()
-            .pointerInput(quad, boxSize, bmp) {
+            .pointerInput(quad, boxSize, bmp, grabRadiusPx) {
               detectDragGestures(
                 onDragStart = { start ->
                   val pts = quad.asList().map { Offset(left + it.x * dw, top + it.y * dh) }
                   val nearest = pts.indices.minByOrNull { hypot(pts[it].x - start.x, pts[it].y - start.y) } ?: -1
-                  draggingIndex = if (nearest >= 0 && hypot(pts[nearest].x - start.x, pts[nearest].y - start.y) < 110f) {
+                  draggingIndex = if (nearest >= 0 && hypot(pts[nearest].x - start.x, pts[nearest].y - start.y) < grabRadiusPx) {
                     nearest
                   } else -1
                 },
@@ -222,8 +255,8 @@ fun CropEditorScreen(
                 onDrag = { change, _ ->
                   if (draggingIndex in 0..3 && dw > 1f && dh > 1f) {
                     change.consume()
-                    val nx = ((change.position.x - left) / dw).coerceIn(0.005f, 0.995f)
-                    val ny = ((change.position.y - top) / dh).coerceIn(0.005f, 0.995f)
+                    val nx = ((change.position.x - left) / dw).coerceIn(0.004f, 0.996f)
+                    val ny = ((change.position.y - top) / dh).coerceIn(0.004f, 0.996f)
                     val list = quad.asList().toMutableList()
                     list[draggingIndex] = NormPoint(nx, ny)
                     quad = DocumentQuad.fromList(list)
@@ -243,9 +276,9 @@ fun CropEditorScreen(
               for (i in 1..3) lineTo(pts[i].x, pts[i].y)
               close()
             }
-            op(this, inner, androidx.compose.ui.graphics.PathOperation.Difference)
+            op(this, inner, PathOperation.Difference)
           }
-          drawPath(outer, color = Color.Black.copy(alpha = 0.42f))
+          drawPath(outer, color = Color.Black.copy(alpha = 0.44f))
 
           // Bold vivid orange quad border
           val poly = Path().apply {
@@ -255,11 +288,11 @@ fun CropEditorScreen(
           }
           drawPath(poly, color = strokeColor, style = Stroke(width = 3.5.dp.toPx()))
 
-          // Translucent orange circle corner dots matching Screenshot 6
+          // Translucent orange circle corner dots + crisp inner dot
           pts.forEachIndexed { idx, p ->
             val active = idx == draggingIndex
             drawCircle(
-              color = strokeColor.copy(alpha = if (active) 0.55f else 0.35f),
+              color = strokeColor.copy(alpha = if (active) 0.55f else 0.30f),
               radius = (if (active) 22.dp else 17.dp).toPx(),
               center = p,
             )
@@ -269,6 +302,7 @@ fun CropEditorScreen(
               center = p,
               style = Stroke(width = 3.dp.toPx()),
             )
+            drawCircle(color = Color.White, radius = 3.5.dp.toPx(), center = p)
           }
 
           // Live circular magnifier loupe while dragging a corner
@@ -303,7 +337,6 @@ fun CropEditorScreen(
                 dstSize = IntSize((loupeRadius * 2).roundToInt(), (loupeRadius * 2).roundToInt()),
               )
             }
-            // Crosshair + border
             drawCircle(color = OrangePrimary, radius = loupeRadius, center = loupeCenter, style = Stroke(width = 3.dp.toPx()))
             drawLine(OrangePrimary, Offset(loupeCenter.x - 14f, loupeCenter.y), Offset(loupeCenter.x + 14f, loupeCenter.y), strokeWidth = 2f)
             drawLine(OrangePrimary, Offset(loupeCenter.x, loupeCenter.y - 14f), Offset(loupeCenter.x, loupeCenter.y + 14f), strokeWidth = 2f)
@@ -318,12 +351,12 @@ fun CropEditorScreen(
 
     // Helper caption
     Text(
-      text = if (isValid) "Drag the dots to the paper corners" else "Corners cannot cross — drag dots outward",
+      text = if (isValid) helperHint else "Corners cannot cross — drag dots outward",
       style = MaterialTheme.typography.bodySmall,
-      color = if (isValid) Color.White.copy(alpha = 0.72f) else Color(0xFFFF6B6B),
+      color = if (isValid) Color.White.copy(alpha = 0.78f) else Color(0xFFFF6B6B),
       modifier = Modifier
         .align(Alignment.CenterHorizontally)
-        .padding(vertical = 8.dp),
+        .padding(horizontal = 16.dp, vertical = 8.dp),
     )
 
     // 4 Quick Crop Action Row: Auto | Full image | Rotate left | Rotate right
@@ -340,7 +373,7 @@ fun CropEditorScreen(
         testTag = "crop_autodetect_button",
       ) {
         val bmp = bitmap ?: return@EditorActionItem
-        quad = DocumentEdgeDetector.detectQuad(bmp)
+        if (!isDetecting) runAutoDetect(bmp)
       }
       EditorActionItem(
         icon = Icons.Rounded.Fullscreen,
@@ -352,6 +385,7 @@ fun CropEditorScreen(
           NormPoint(0.01f, 0.01f), NormPoint(0.99f, 0.01f),
           NormPoint(0.99f, 0.99f), NormPoint(0.01f, 0.99f),
         )
+        helperHint = "Full image selected"
       }
       EditorActionItem(
         icon = Icons.AutoMirrored.Rounded.RotateLeft,
@@ -367,19 +401,50 @@ fun CropEditorScreen(
       ) { rotateBitmapLocal(90f) }
     }
 
-    // Bottom 5-icon tool dock (matches Screenshot 6)
+    // Bottom 5-icon tool dock
     EditorBottomDock(
       activeTab = "crop",
       onCrop = {},
       onFilter = {
-        onApply(DocumentEdgeDetector.orderCornersAroundCentroid(quad.asList()))
-        onGoToFilter?.invoke()
+        val ordered = DocumentEdgeDetector.orderCornersAroundCentroid(quad.asList())
+        if (onGoToFilter != null) onGoToFilter(ordered, rotationDeg)
+        else onApply(ordered, rotationDeg)
       },
       onRotate = { rotateBitmapLocal(90f) },
       onRetake = onRetake ?: onBack,
       onDelete = onDelete ?: onBack,
     )
   }
+}
+
+private fun defaultInsetQuad(
+  mode: DocumentEdgeDetector.DetectionMode,
+  imgW: Float,
+  imgH: Float,
+): DocumentQuad {
+  if (mode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
+    val imgRatio = (imgW / imgH.coerceAtLeast(0.01f)).coerceAtLeast(0.2f)
+    val idRatio = IdCardSpec.ID1_ASPECT_RATIO.toFloat()
+    val wFrac: Float
+    val hFrac: Float
+    if (imgRatio >= idRatio) {
+      hFrac = 0.62f
+      wFrac = (hFrac * idRatio / imgRatio).coerceAtMost(0.86f)
+    } else {
+      wFrac = 0.82f
+      hFrac = (wFrac * imgRatio / idRatio).coerceAtMost(0.76f)
+    }
+    val x0 = (1f - wFrac) / 2f
+    val y0 = (1f - hFrac) / 2f
+    return DocumentQuad(
+      NormPoint(x0, y0), NormPoint(x0 + wFrac, y0),
+      NormPoint(x0 + wFrac, y0 + hFrac), NormPoint(x0, y0 + hFrac),
+    )
+  }
+  return DocumentQuad(
+    NormPoint(0.06f, 0.06f), NormPoint(0.94f, 0.06f),
+    NormPoint(0.94f, 0.94f), NormPoint(0.06f, 0.94f),
+  )
 }
 
 @Composable

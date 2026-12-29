@@ -400,11 +400,13 @@ class DocumentRepository(
     val dir = storage.idSessionDir(session.id)
     val side = if (isFront) "front" else "back"
     val orig = File(dir, "${side}_orig.jpg")
-    sourceFile.copyTo(orig, overwrite = true)
+    if (sourceFile.canonicalPath != orig.canonicalPath) {
+      sourceFile.copyTo(orig, overwrite = true)
+    }
     val rect = File(dir, "${side}_rect.jpg")
     if (rectifiedBitmap != null) {
       storage.saveBitmapJpeg(rectifiedBitmap, rect, 94)
-    } else {
+    } else if (!rect.exists() && orig.exists()) {
       orig.copyTo(rect, overwrite = true)
     }
     val updated = if (isFront) {

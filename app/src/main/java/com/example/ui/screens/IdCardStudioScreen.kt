@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Refresh
@@ -97,6 +98,8 @@ fun IdCardStudioScreen(
   onCaptureBack: () -> Unit,
   onImportFront: () -> Unit,
   onImportBack: () -> Unit,
+  onAdjustFront: () -> Unit = {},
+  onAdjustBack: () -> Unit = {},
   onUpdateSettings: (CardProfileType, IdCardLayout, Double, Double, Double) -> Unit,
   onNewSession: () -> Unit,
   onSavePdf: () -> Unit,
@@ -246,8 +249,10 @@ fun IdCardStudioScreen(
           isComplete = hasFront,
           captureTag = "id_capture_front",
           importTag = "id_import_front",
+          adjustTag = "id_adjust_front",
           onCapture = onCaptureFront,
           onImport = onImportFront,
+          onAdjust = if (hasFront) onAdjustFront else null,
           modifier = Modifier.weight(1f),
         )
         IdFaceCard(
@@ -257,8 +262,10 @@ fun IdCardStudioScreen(
           isComplete = hasBack,
           captureTag = "id_capture_back",
           importTag = "id_import_back",
+          adjustTag = "id_adjust_back",
           onCapture = onCaptureBack,
           onImport = onImportBack,
+          onAdjust = if (hasBack) onAdjustBack else null,
           modifier = Modifier.weight(1f),
         )
       }
@@ -477,8 +484,10 @@ private fun IdFaceCard(
   isComplete: Boolean,
   captureTag: String,
   importTag: String,
+  adjustTag: String,
   onCapture: () -> Unit,
   onImport: () -> Unit,
+  onAdjust: (() -> Unit)?,
   modifier: Modifier = Modifier,
 ) {
   Card(
@@ -565,6 +574,20 @@ private fun IdFaceCard(
             contentDescription = "Import $title image",
             modifier = Modifier.size(18.dp),
           )
+        }
+      }
+      if (onAdjust != null) {
+        OutlinedButton(
+          onClick = onAdjust,
+          contentPadding = PaddingValues(horizontal = 8.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag(adjustTag),
+        ) {
+          Icon(Icons.Rounded.Crop, contentDescription = "Adjust $title crop", modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Adjust crop", style = MaterialTheme.typography.labelMedium)
         }
       }
     }

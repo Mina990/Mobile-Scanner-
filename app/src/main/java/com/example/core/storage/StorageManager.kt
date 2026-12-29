@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.FileProvider
@@ -151,8 +152,50 @@ class StorageManager(private val context: Context) {
         inSampleSize = sample
         inPreferredConfig = Bitmap.Config.ARGB_8888
       }
-      BitmapFactory.decodeFile(path, opts)
+      val raw = BitmapFactory.decodeFile(path, opts) ?: return@withContext null
+      val oriented = applyExifOrientation(path, raw)
+      if (oriented.config != Bitmap.Config.ARGB_8888) {
+        val copy = oriented.copy(Bitmap.Config.ARGB_8888, false)
+        if (copy != null) {
+          oriented.recycle()
+          return@withContext copy
+        }
+      }
+      oriented
     }
+
+  private fun applyExifOrientation(path: String, bitmap: Bitmap): Bitmap {
+    val orientation = runCatching {
+      ExifInterface(path).getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL,
+      )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = Matrix()
+    when (orientation) {
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+      ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.postRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.postRotate(270f)
+        matrix.postScale(-1f, 1f)
+      }
+      else -> return bitmap
+    }
+
+    return runCatching {
+      val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+      if (rotated !== bitmap) bitmap.recycle()
+      rotated
+    }.getOrDefault(bitmap)
+  }
 
   suspend fun rotateFileInPlaceDerivative(sourcePath: String, targetFile: File, degrees: Int): Bitmap? =
     withContext(Dispatchers.IO) {

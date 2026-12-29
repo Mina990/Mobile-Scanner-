@@ -235,27 +235,43 @@ class MainViewModel(
 
   // --- Crop, Perspective & Enhancement ---
 
-  suspend fun loadCropSource(pageId: String): Pair<Bitmap, DocumentQuad>? = withContext(Dispatchers.IO) {
+  suspend fun loadCropSource(pageId: String): Pair<Bitmap, DocumentQuad?>? = withContext(Dispatchers.IO) {
     val page = repository.getPage(pageId) ?: return@withContext null
-    val bmp = repository.storage.decodeSampledBitmap(page.originalPath, 1600) ?: return@withContext null
-    val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentEdgeDetector.detectQuad(bmp)
-    bmp to quad
+    val raw = repository.storage.decodeSampledBitmap(page.originalPath, 1600) ?: return@withContext null
+    val oriented = rotateBitmapIfNeeded(raw, page.rotationDegrees)
+    val savedQuad = JsonCodec.decodeQuad(page.cropJson)
+    oriented to savedQuad
+  }
+
+  private fun rotateBitmapIfNeeded(src: Bitmap, degrees: Int): Bitmap {
+    val norm = ((degrees % 360) + 360) % 360
+    if (norm == 0) return src
+    val m = android.graphics.Matrix().apply { postRotate(norm.toFloat()) }
+    return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true).also {
+      if (it !== src) src.recycle()
+    }
   }
 
   fun applyCropAndPerspective(
     pageId: String,
     quad: DocumentQuad,
+    rotationDegrees: Int = 0,
     onDone: () -> Unit,
   ) {
     viewModelScope.launch {
       val ok = runBusy("Correcting perspective…") {
         val page = repository.getPage(pageId) ?: error("Page not found")
-        val orig = repository.storage.decodeSampledBitmap(page.originalPath, 2200)
+        val totalRot = ((page.rotationDegrees + rotationDegrees) % 360 + 360) % 360
+        val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2200)
           ?: error("Unable to read original image")
+        val oriented = rotateBitmapIfNeeded(rawOrig, totalRot)
         val rectified = withContext(Dispatchers.Default) {
-          DocumentEdgeDetector.rectifyPerspective(orig, quad)
+          DocumentEdgeDetector.rectifyPerspective(oriented, quad)
         }
-        orig.recycle()
+        oriented.recycle()
+        if (totalRot != page.rotationDegrees) {
+          repository.rotatePage(pageId, rotationDegrees)
+        }
         val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.NATURAL)
         val profile = runCatching { EnhanceProfile.valueOf(page.enhanceProfile) }.getOrDefault(EnhanceProfile.DOCUMENT)
         repository.saveProcessedPage(pageId, rectified, filter, profile, JsonCodec.encodeQuad(quad))
@@ -273,7 +289,8 @@ class MainViewModel(
     paperColor: Float = 0.55f,
   ): Triple<Bitmap, Bitmap, QualityMetrics>? = withContext(Dispatchers.Default) {
     val page = repository.getPage(pageId) ?: return@withContext null
-    val orig = repository.storage.decodeSampledBitmap(page.originalPath, 1100) ?: return@withContext null
+    val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 1100) ?: return@withContext null
+    val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
     val cropBase = if (page.cropJson != null) {
       val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentQuad.FULL
       DocumentEdgeDetector.rectifyPerspective(orig, quad).also { if (it !== orig) orig.recycle() }
@@ -295,7 +312,8 @@ class MainViewModel(
         val anchor = repository.getPage(pageId) ?: error("Page not found")
         val targets = if (applyToAll) repository.getPages(anchor.documentId) else listOf(anchor)
         for (page in targets) {
-          val orig = repository.storage.decodeSampledBitmap(page.originalPath, 2000) ?: continue
+          val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2000) ?: continue
+          val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
           val quad = JsonCodec.decodeQuad(page.cropJson)
           val base = withContext(Dispatchers.Default) {
             if (quad != null) DocumentEdgeDetector.rectifyPerspective(orig, quad) else orig
@@ -366,15 +384,45 @@ class MainViewModel(
 
   // --- ID Card Studio (Frozen ISO/IEC 7810 ID-1) ---
 
-  fun saveIdCardFace(isFront: Boolean, imageFile: File, quad: DocumentQuad? = null) {
+  fun stageIdCardOriginal(isFront: Boolean, imageFile: File, onReady: () -> Unit) {
+    viewModelScope.launch {
+      val updated = runBusy(if (isFront) "Preparing Front side…" else "Preparing Back side…") {
+        val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
+        // Persist immutable original immediately so cancelling crop never loses the capture!
+        repository.saveIdCardFace(session.id, isFront, imageFile, rectifiedBitmap = null)
+      }
+      if (updated != null) {
+        _activeIdSession.value = updated
+        onReady()
+      }
+    }
+  }
+
+  suspend fun loadIdCardCropSource(isFront: Boolean): Pair<Bitmap, DocumentQuad?>? =
+    withContext(Dispatchers.IO) {
+      val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
+      val path = if (isFront) session.frontOriginalPath else session.backOriginalPath
+      if (path.isNullOrBlank()) return@withContext null
+      val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@withContext null
+      bmp to null
+    }
+
+  fun saveIdCardFace(
+    isFront: Boolean,
+    imageFile: File,
+    quad: DocumentQuad? = null,
+    rotationDegrees: Int = 0,
+    onDone: () -> Unit = {},
+  ) {
     viewModelScope.launch {
       val updated = runBusy(if (isFront) "Saving Front side…" else "Saving Back side…") {
         val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
-        val orig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 1800)
+        val rawOrig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 1800)
           ?: error("Could not decode ID card capture")
+        val orig = rotateBitmapIfNeeded(rawOrig, rotationDegrees)
         val targetRatio = session.customWidthMm / session.customHeightMm.coerceAtLeast(1.0)
         val radiusRatio = (session.customCornerRadiusMm / session.customWidthMm.coerceAtLeast(1.0)).toFloat()
-        val useQuad = quad ?: DocumentEdgeDetector.detectQuad(orig)
+        val useQuad = quad ?: DocumentEdgeDetector.detectQuad(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
         val rectified = withContext(Dispatchers.Default) {
           DocumentEdgeDetector.rectifyPerspective(
             source = orig,
@@ -393,6 +441,7 @@ class MainViewModel(
         _activeIdSession.value = updated
         refreshStorageStats()
         emit(if (isFront) "Front saved securely — ready for Back" else "Back saved — ready to preview or print")
+        onDone()
       }
     }
   }
@@ -542,11 +591,11 @@ class MainViewModel(
             else -> 950
           }
           val imgs = pages.mapNotNull { p ->
-            val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
+            val hasProcessed = p.processedPath?.let { File(it).exists() } == true
+            val path = if (hasProcessed) p.processedPath!! else p.originalPath
             val bmp = repository.storage.decodeSampledBitmap(path, maxDim) ?: return@mapNotNull null
-            val rotated = if (p.rotationDegrees != 0) {
-              val m = android.graphics.Matrix().apply { postRotate(p.rotationDegrees.toFloat()) }
-              Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also { if (it !== bmp) bmp.recycle() }
+            val rotated = if (!hasProcessed && p.rotationDegrees != 0) {
+              rotateBitmapIfNeeded(bmp, p.rotationDegrees)
             } else bmp
             val lines = p.ocrTranscript?.lines()?.filter { it.isNotBlank() } ?: emptyList()
             val wPt = if (options.pageSize == PdfPageSize.ORIGINAL) rotated.width * 72.0 / 200.0 else options.pageSize.widthMm * IdCardSpec.MM_TO_PT
