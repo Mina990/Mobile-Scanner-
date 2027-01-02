@@ -17,6 +17,6 @@
     <string name="print_disclosure">Printing hands a temporary copy to your selected Android Print Service. Disable Fit-to-Page and select Actual Size (100%) for exact ID-1 dimensions.</string>
     <string name="share_disclosure">Sharing opens the Android Sharesheet with a temporary copy. ClearScan does not control what external apps do with shared files.</string>
     <string name="signature_disclosure">Visual signatures are ink overlays, not PKI digital certificates. Secure redaction is deferred beyond v1.</string>
-    <string name="ocr_gate_notice">Embedded text inside digital PDFs can be extracted offline instantly via PdfBox-Android. Automated neural OCR weights for scanned photos (PP-OCR/Tesseract traineddata) remain pending Phase 6 license and benchmark closure — zero cloud OCR is used. Manual proofreading and TXT / ECMA-376 DOCX / Searchable PDF exports are active offline.</string>
+    <string name="ocr_gate_notice">100% offline OCR is active using Tesseract4Android 4.9.0 and bundled Apache-2.0 English &amp; Arabic LSTM models (zero cloud, zero INTERNET). Embedded text inside digital PDFs can also be extracted instantly via PdfBox-Android. Export recognized text to TXT, ECMA-376 DOCX, or Searchable PDF.</string>
     <string name="pdf_crypto_info">Password protection uses PdfBox-Android 2.0.27.0 StandardProtectionPolicy with explicit AES-256 (setPreferAES(true)). Passwords are never saved to disk or logs.</string>
 </resources>

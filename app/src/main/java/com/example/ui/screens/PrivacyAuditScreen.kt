@@ -21,10 +21,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.Pending
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -43,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.data.ExportJobEntity
 import com.example.core.util.OfflineAuditReport
+import com.example.core.util.OpenSourceLicenses
 import com.example.ui.components.MetricBadge
 import com.example.ui.components.OfflineStatusPill
 import com.example.ui.components.formatBytes
@@ -59,6 +62,7 @@ fun PrivacyAuditScreen(
   onRunAudit: () -> Unit = {},
   onExportAuditReport: () -> Unit = {},
   onPrintCalibrationSheet: () -> Unit = {},
+  onOpenLicenses: () -> Unit = {},
   onToggleDarkTheme: (Boolean) -> Unit,
   onToggleAutoDetect: (Boolean) -> Unit,
   onCleanTempCache: () -> Unit,
@@ -252,13 +256,28 @@ fun PrivacyAuditScreen(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Text("Integrated Offline Engines", style = MaterialTheme.typography.titleSmall)
-          AuditRow("OpenCV 4.13.0 (Apache 2.0)", "Multi-strategy HSV/Otsu/Canny contour detector & warpPerspective", true)
-          AuditRow("PdfBox-Android 2.0.27.0 (Apache 2.0)", "Merge, Split, Unlock, AES-256 encryption & digital PDF text extraction", true)
-          AuditRow("ZXing Core 3.5.4 (Apache 2.0)", "100% offline QR & barcode scanner (CameraX + Gallery)", true)
-          AuditRow("Phase 6 • Scanned Photo OCR Weights", "Digital PDF text extraction is live; neural traineddata remains pending license/benchmark", false)
+          Text("Free & Open-Source Attribution", style = MaterialTheme.typography.titleSmall)
+          AuditRow("100% Free — Zero Paid Features", "No subscriptions, no ads, no trial limits, no watermarks", true)
+          AuditRow("OpenCV 4.13.0 (Apache-2.0)", "Multi-strategy HSV/Otsu/Canny contour detector & warpPerspective", true)
+          AuditRow("PdfBox-Android 2.0.27.0 (Apache-2.0)", "Merge, Split, Unlock, AES-256 encryption & digital PDF text extraction", true)
+          AuditRow("Bouncy Castle 1.72 (MIT-style)", "Transitive local AES-256 PDF crypto engine (zero network)", true)
+          AuditRow("ZXing Core 3.5.4 (Apache-2.0)", "100% offline QR & barcode scanner (CameraX + Gallery)", true)
+          AuditRow("Tesseract4Android 4.9.0 + tessdata_fast (Apache-2.0)", "100% offline English & Arabic LSTM OCR (zero cloud)", true)
+          AuditRow("Inter / Space Grotesk / JetBrains Mono", "Bundled typefaces licensed under SIL Open Font License 1.1", true)
+          Button(
+            onClick = onOpenLicenses,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("privacy_open_licenses_button"),
+          ) {
+            Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("View All ${OpenSourceLicenses.entries.size} Licenses & Notices")
+          }
+          AuditRow("Phase 6 • Offline OCR (English + Arabic)", "Active via Tesseract4Android 4.9.0 & bundled Apache-2.0 tessdata_fast models", true)
           AuditRow("Phase 10 • Physical ID-1 Caliper Check", "Calibration PDF (100 mm ruler + duplex mirror) ready — verify at 100% on real printers", false)
-          AuditRow("Phase 11 • External Packet Capture", "On-device manifest/backup/ELF checks active — run network capture before store release", false)
+          AuditRow("Phase 11 • External Packet Capture", "On-device manifest/backup/ELF/license checks active — run network capture before store release", false)
         }
       }
     }

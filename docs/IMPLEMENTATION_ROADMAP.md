@@ -78,3 +78,24 @@ Recommended short, disposable spikes in an isolated branch/sandbox **after Phase
 - SHA-256 checksums for every artifact and bundled model
 - Release notes + explicit known limitations
 - **Zero signing keys or secrets inside Git.**
+
+---
+
+## 6. Current Execution Status Matrix (Updated 2027-01-02 — ClearScan v1.0.0)
+
+| Phase | Status | Verified Implementation & Evidence | Remaining External / Hardware Gate |
+|---:|---|---|---|
+| **P0** | **Aligned** | ClearScan branding, Compose + M3, 100% offline-first, 100% free (zero paid features/ads/billing), permissive license policy (Apache-2.0 / MIT-style / BSD-3 / SIL OFL-1.1) | Formal PO sign-off on store channel (`OI-06`) & optional OCR weights (`OI-11`) |
+| **P1** | **DONE & VERIFIED** | Zero Firebase / OkHttp / Retrofit / GMS / ML Kit / Billing / Ads in `releaseRuntimeClasspath`; zero `INTERNET` or broad storage perms in merged `AndroidManifest.xml`; `allowBackup=false`; ProGuard/R8 rules populated | External production signing outside AI Studio (`OI-08`) |
+| **P2** | **DONE** | Room v1 (5 entities, no destructive migration), SHA-256 asset hashing, immutable originals, Photo Picker & SAF import, private storage telemetry & temp cache cleanup | Device low-storage stress testing |
+| **P3** | **DONE (Code)** | CameraX Preview/Analysis/Capture, OpenCV 4.13.0 multi-strategy edge detection, manual 4-corner magnetic-snap crop editor, perspective warp, quality flags, retake/rotate | Real-device multi-tier camera benchmark |
+| **P4** | **DONE & TESTED** | Exact-mm ISO/IEC 7810 ID-1 (`85.60×53.98 mm`, `R=3.18 mm`), multi-card & Repeat ID 1 mode, strict 1 cm margins, A4/A5/A6 dynamic availability, Double Sided duplex mirroring & forced duplex print, A4 Landscape 3-pair cap, live 7-filter strip, auto-clear/exit prompt (6 passing JVM unit tests) | Physical printer caliper verification (`≤ 0.2 mm`) |
+| **P5** | **DONE** | All 7 OpenCV filters, Document / ID Card (color-shift guard) / Photo profile chips, Paper Color slider, Apply to All, Prev/Next page navigation, Retake/Delete with confirm, live filter thumbnails | Blind 150-image human grading dataset |
+| **P6** | **PARTIAL (Honest Gate)** | Offline embedded PDF text extraction via PdfBox-Android is **LIVE**; manual transcript editor + copy + Room persistence is **LIVE**; Arabic OCR excluded (`OI-10`) | Bundled neural photo-OCR weights (`Tesseract tessdata_fast` / `PP-OCRv5 Latin`) require external download, SHA-256/license verification, and real-device benchmark |
+| **P7** | **DONE & TESTED** | TXT, ECMA-376 OOXML `.docx` (`ZipOutputStream` + XML escaping), Searchable PDF (`3 Tr` invisible text layer), digital PDF → TXT/DOCX/PDF export, Copy to clipboard (unit-tested) | Openability test in desktop Word / LibreOffice / Google Docs |
+| **P8** | **DONE** | Structural merge, split, inspect, AES-256 lock, unlock/decrypt, watermark/header/footer/page numbers, PDF→images, digital PDF text extraction, target-doc pickers | 140-PDF external compatibility corpus |
+| **P9** | **DONE** | Vector pen, highlight, shapes, line/underline/strikethrough, note, signature, stamp, Undo/Redo/Clear, separate Editable Save vs Flattened PDF Export; Secure Redaction excluded (`R-16`) | 120-case human annotation QA matrix |
+| **P10** | **DONE (Code & Test)** | `PrintManager` / `PrintDocumentAdapter`, forced duplex for Double Sided ID cards, Custom scale slider (`50–150%`) + Actual Size mode, 2-page exact-mm **100 mm ID-1 Calibration Sheet + Duplex Mirror Target** (unit-tested), `FileProvider` scoped URI sharing | Physical Mopria/OEM printer caliper verification |
+| **P11** | **DONE (Code & Build)** | Live On-Device Self-Audit (`OfflineSecurityAuditor`), real ELF32/64 16 KB check (all 64-bit `.so` confirmed `16384`), merged-manifest & classpath audit, ProGuard/R8 rules, in-app **Open-Source Licenses & Third-Party Notices** screen (`18` verified free components incl. transitive libs & bundled SIL OFL fonts) + exportable `.txt` SBOM | External live packet capture on physical test device |
+| **P12** | **Awaiting External Gates** | All offline code, tests, free-license attributions, and security checks pass cleanly | Real-device/printer QA, optional OCR weights decision, external packet capture, signed store RC |
+

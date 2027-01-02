@@ -4,6 +4,7 @@ import com.example.core.model.AnnotationTool
 import com.example.core.model.DocumentQuad
 import com.example.core.model.NormPoint
 import com.example.core.model.VectorAnnotation
+import com.example.engine.image.ImageAdjustments
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -91,5 +92,33 @@ object JsonCodec {
         }
       }
     }.getOrDefault(emptyList())
+  }
+  fun encodeAdjustments(adj: ImageAdjustments): String {
+    val c = adj.clamped()
+    return JSONObject()
+      .put("shadow", c.shadowRemoval.toDouble())
+      .put("brightness", c.brightness.toDouble())
+      .put("contrast", c.contrast.toDouble())
+      .put("sharpness", c.sharpness.toDouble())
+      .put("saturation", c.saturation.toDouble())
+      .put("glare", c.glareCalm.toDouble())
+      .put("dewarp", c.dewarp.toDouble())
+      .toString()
+  }
+
+  fun decodeAdjustments(json: String?): ImageAdjustments {
+    if (json.isNullOrBlank()) return ImageAdjustments.NEUTRAL
+    return runCatching {
+      val obj = JSONObject(json)
+      ImageAdjustments(
+        shadowRemoval = obj.optDouble("shadow", 0.0).toFloat(),
+        brightness = obj.optDouble("brightness", 0.0).toFloat(),
+        contrast = obj.optDouble("contrast", 0.0).toFloat(),
+        sharpness = obj.optDouble("sharpness", 0.0).toFloat(),
+        saturation = obj.optDouble("saturation", 0.0).toFloat(),
+        glareCalm = obj.optDouble("glare", 0.0).toFloat(),
+        dewarp = obj.optDouble("dewarp", 0.0).toFloat(),
+      ).clamped()
+    }.getOrDefault(ImageAdjustments.NEUTRAL)
   }
 }

@@ -64,6 +64,7 @@ import java.util.concurrent.TimeUnit
 @Composable
 fun HomeScreen(
   documents: List<DocumentEntity>,
+  documentSizes: Map<String, Long> = emptyMap(),
   onScanClick: () -> Unit,
   onGalleryClick: () -> Unit,
   onOpenPdfClick: () -> Unit,
@@ -303,6 +304,7 @@ fun HomeScreen(
       items(documents.take(8), key = { it.id }) { doc ->
         RecentDocCard(
           doc = doc,
+          sizeBytes = documentSizes[doc.id] ?: 0L,
           onClick = { onDocumentClick(doc.id) },
         )
       }
@@ -384,11 +386,9 @@ private fun QuickTile(
 @Composable
 private fun RecentDocCard(
   doc: DocumentEntity,
+  sizeBytes: Long,
   onClick: () -> Unit,
 ) {
-  val sizeBytes = doc.originalPdfPath?.let { File(it).takeIf(File::exists)?.length() }
-    ?: doc.coverThumbnailPath?.let { File(it).takeIf(File::exists)?.length()?.times(doc.pageCount.coerceAtLeast(1) * 5L) }
-    ?: 0L
 
   Surface(
     onClick = onClick,

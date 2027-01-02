@@ -1,5 +1,6 @@
 package com.example.engine.pdf
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
@@ -12,8 +13,10 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.Dispatchers
@@ -327,6 +330,81 @@ object PdfToolkit {
         }
       }
     }
+
+  /**
+   * Embeds a real searchable, selectable Unicode invisible text layer (`3 Tr`) onto each page
+   * of [sourcePdf] using the bundled SIL OFL-1.1 `IBMPlexSansArabic-Regular.ttf` subsetted
+   * Type0 font (supports Arabic + English/Latin in the same PDF).
+   */
+  suspend fun attachUnicodeSearchableTextLayer(
+    context: Context,
+    sourcePdf: File,
+    outputFile: File,
+    perPageLines: List<List<String>>,
+  ) = withContext(Dispatchers.IO) {
+    val temp = File(outputFile.parentFile ?: sourcePdf.parentFile, ".tmp_uni_${outputFile.name}")
+    PDDocument.load(sourcePdf, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+      val unicodeFont = context.assets.open("fonts/IBMPlexSansArabic-Regular.ttf").use { stream ->
+        PDType0Font.load(doc, stream, true)
+      }
+      val pageCount = doc.numberOfPages
+      for (i in 0 until pageCount) {
+        val lines = perPageLines.getOrNull(i).orEmpty()
+          .map { filterEncodableText(unicodeFont, it) }
+          .filter { it.isNotBlank() }
+        if (lines.isEmpty()) continue
+
+        val page = doc.getPage(i)
+        val box = page.mediaBox
+        val pw = box.width
+        val ph = box.height
+        val lineStep = ((ph * 0.90f) / lines.size.coerceAtLeast(1)).coerceIn(8f, 22f)
+        val fontSize = (lineStep * 0.65f).coerceIn(6f, 13f)
+
+        PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+          cs.setRenderingMode(RenderingMode.NEITHER) // PDF 3 Tr — invisible selectable/searchable text
+          cs.setFont(unicodeFont, fontSize)
+          lines.forEachIndexed { lineIdx, line ->
+            val y = (ph - 24f - (lineIdx + 1) * lineStep).coerceAtLeast(8f)
+            cs.beginText()
+            cs.newLineAtOffset(18f, y)
+            runCatching { cs.showText(line) }
+            cs.endText()
+          }
+        }
+      }
+      doc.save(temp)
+    }
+    if (outputFile.exists()) outputFile.delete()
+    if (!temp.renameTo(outputFile)) {
+      temp.copyTo(outputFile, overwrite = true)
+      temp.delete()
+    }
+  }
+
+  private fun filterEncodableText(font: PDType0Font, raw: String): String {
+    val sb = StringBuilder(raw.length)
+    var idx = 0
+    while (idx < raw.length) {
+      val cp = raw.codePointAt(idx)
+      val charCount = Character.charCount(cp)
+      val chStr = String(Character.toChars(cp))
+      if (cp in 32..126 || cp >= 160) {
+        val ok = runCatching {
+          font.encode(chStr)
+          true
+        }.getOrDefault(false)
+        if (ok) sb.append(chStr)
+        else if (cp == 9) sb.append(' ')
+      }
+      idx += charCount
+    }
+    return sb.toString().trim()
+  }
+
+  /** Checks whether any string in [lines] contains non-ASCII Unicode (e.g., Arabic OCR text). */
+  fun hasNonAsciiText(lines: Collection<String>): Boolean =
+    lines.any { s -> s.any { it.code > 126 } }
 
   private fun sanitizeAscii(raw: String): String =
     raw.map { if (it.code in 32..126) it else ' ' }.joinToString("")

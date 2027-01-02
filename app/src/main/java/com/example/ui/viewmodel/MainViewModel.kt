@@ -37,10 +37,15 @@ import com.example.core.util.OfflineAuditReport
 import com.example.core.util.OfflineSecurityAuditor
 import com.example.engine.export.DocxExporter
 import com.example.engine.image.ImageEnhancer
+import com.example.engine.ocr.OcrLanguage
+import com.example.engine.ocr.OcrResult
+import com.example.engine.ocr.OfflineOcrEngine
 import com.example.engine.pdf.PdfToolkit
 import com.example.engine.pdf.PrecisionPdfWriter
 import com.example.engine.print.PrintHelper
 import com.example.engine.scan.DocumentEdgeDetector
+import com.example.ui.screens.EnhanceSource
+import com.example.ui.screens.ExportAction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,6 +122,8 @@ class MainViewModel(
   private val _idCardMode = MutableStateFlow(IdCardMode.DIFFERENT)
   val idCardMode: StateFlow<IdCardMode> = _idCardMode.asStateFlow()
 
+  private val pendingCapturedQuads = java.util.concurrent.ConcurrentHashMap<String, DocumentQuad>()
+
   private val _idRepeatCount = MutableStateFlow(1)
   val idRepeatCount: StateFlow<Int> = _idRepeatCount.asStateFlow()
 
@@ -135,6 +142,9 @@ class MainViewModel(
   private val _auditReport = MutableStateFlow<OfflineAuditReport?>(null)
   val auditReport: StateFlow<OfflineAuditReport?> = _auditReport.asStateFlow()
 
+  private val _documentSizes = MutableStateFlow<Map<String, Long>>(emptyMap())
+  val documentSizes: StateFlow<Map<String, Long>> = _documentSizes.asStateFlow()
+
   private fun resetIdUiDefaults() {
     _idSessionExported.value = false
     _idPaperSize.value = PdfPageSize.A4
@@ -146,6 +156,7 @@ class MainViewModel(
     _idRepeatCount.value = 1
     _idFilter.value = FilterType.ORIGINAL
     _idPaperColor.value = 1.0f
+    pendingCapturedQuads.keys.removeAll { it.startsWith("id_") || it.startsWith("card_") }
   }
 
   init {
@@ -153,6 +164,11 @@ class MainViewModel(
       _activeIdSession.value = repository.beginFreshIdCardSession()
       _idSessionExported.value = false
       refreshStorageStats()
+    }
+    viewModelScope.launch {
+      documents.collect { docs ->
+        _documentSizes.value = repository.computeDocumentSizesBytes(docs)
+      }
     }
   }
 
@@ -188,6 +204,7 @@ class MainViewModel(
         documentsBytes = repository.storage.getStorageUsageBytes(),
         cacheBytes = repository.storage.getCacheUsageBytes(),
       )
+      _documentSizes.value = repository.computeDocumentSizesBytes(documents.value)
     }
   }
 
@@ -205,12 +222,21 @@ class MainViewModel(
 
   // --- Capture & Import ---
 
-  fun onImageCaptured(file: File, onReady: (docId: String, pageId: String) -> Unit) {
+  fun onImageCaptured(
+    file: File,
+    liveQuad: DocumentQuad? = null,
+    onReady: (docId: String, pageId: String) -> Unit,
+  ) {
     viewModelScope.launch {
       val result = runBusy("Saving scan securely…") {
         repository.createDocumentFromImageFile(file, SourceType.CAMERA)
       }
       if (result != null) {
+        if (liveQuad != null && DocumentEdgeDetector.isValidConvexQuad(liveQuad)) {
+          pendingCapturedQuads[result.second] = liveQuad
+        } else {
+          pendingCapturedQuads.remove(result.second)
+        }
         refreshStorageStats()
         onReady(result.first, result.second)
       }
@@ -295,6 +321,16 @@ class MainViewModel(
     val raw = repository.storage.decodeSampledBitmap(page.originalPath, 1600) ?: return@withContext null
     val oriented = rotateBitmapIfNeeded(raw, page.rotationDegrees)
     val savedQuad = JsonCodec.decodeQuad(page.cropJson)
+    if (savedQuad != null && savedQuad != DocumentQuad.FULL && DocumentEdgeDetector.isValidConvexQuad(savedQuad)) {
+      return@withContext oriented to savedQuad
+    }
+    val liveSeed = pendingCapturedQuads[pageId]
+    if (liveSeed != null) {
+      val reconciled = withContext(Dispatchers.Default) {
+        DocumentEdgeDetector.reconcileLiveQuad(oriented, liveSeed, DocumentEdgeDetector.DetectionMode.DOCUMENT)?.quad
+      }
+      return@withContext oriented to reconciled
+    }
     oriented to savedQuad
   }
 
@@ -333,7 +369,10 @@ class MainViewModel(
         rectified.recycle()
         true
       }
-      if (ok == true) onDone()
+      if (ok == true) {
+        pendingCapturedQuads.remove(pageId)
+        onDone()
+      }
     }
   }
 
@@ -342,6 +381,18 @@ class MainViewModel(
     filter: FilterType,
     profile: EnhanceProfile,
     paperColor: Float = 1.0f,
+  ): Triple<Bitmap, Bitmap, QualityMetrics>? = previewEnhancementWithAdjustments(
+    pageId = pageId,
+    filter = filter,
+    profile = profile,
+    adjustments = com.example.engine.image.ImageAdjustments.fromLegacyPaperColor(filter, paperColor),
+  )
+
+  suspend fun previewEnhancementWithAdjustments(
+    pageId: String,
+    filter: FilterType,
+    profile: EnhanceProfile,
+    adjustments: com.example.engine.image.ImageAdjustments,
   ): Triple<Bitmap, Bitmap, QualityMetrics>? = withContext(Dispatchers.Default) {
     val page = repository.getPage(pageId) ?: return@withContext null
     val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2400) ?: return@withContext null
@@ -350,8 +401,27 @@ class MainViewModel(
       val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentQuad.FULL
       DocumentEdgeDetector.rectifyPerspective(orig, quad).also { if (it !== orig) orig.recycle() }
     } else orig
-    val result = ImageEnhancer.applyFilter(cropBase, filter, profile, paperColor)
+    val result = ImageEnhancer.applyFilter(cropBase, filter, profile, adjustments)
     Triple(cropBase, result.bitmap, result.quality)
+  }
+
+  suspend fun loadEnhanceSource(pageId: String): EnhanceSource? = withContext(Dispatchers.Default) {
+    val page = repository.getPage(pageId) ?: return@withContext null
+    val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2400) ?: return@withContext null
+    val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
+    val cropBase = if (page.cropJson != null) {
+      val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentQuad.FULL
+      DocumentEdgeDetector.rectifyPerspective(orig, quad).also { if (it !== orig) orig.recycle() }
+    } else orig
+    val profile = runCatching { EnhanceProfile.valueOf(page.enhanceProfile) }.getOrDefault(EnhanceProfile.DOCUMENT)
+    val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.ORIGINAL)
+    val adjustments = JsonCodec.decodeAdjustments(page.adjustmentsJson)
+    EnhanceSource(
+      baseBitmap = cropBase,
+      profile = profile,
+      filter = filter,
+      adjustments = adjustments,
+    )
   }
 
   fun saveEnhancement(
@@ -361,11 +431,28 @@ class MainViewModel(
     paperColor: Float = 1.0f,
     applyToAll: Boolean = false,
     onDone: () -> Unit,
+  ) = saveEnhancementWithAdjustments(
+    pageId = pageId,
+    filter = filter,
+    profile = profile,
+    adjustments = com.example.engine.image.ImageAdjustments.fromLegacyPaperColor(filter, paperColor),
+    applyToAll = applyToAll,
+    onDone = onDone,
+  )
+
+  fun saveEnhancementWithAdjustments(
+    pageId: String,
+    filter: FilterType,
+    profile: EnhanceProfile,
+    adjustments: com.example.engine.image.ImageAdjustments,
+    applyToAll: Boolean = false,
+    onDone: () -> Unit,
   ) {
     viewModelScope.launch {
-      val ok = runBusy(if (applyToAll) "Applying to all pages…" else "Applying ${filter.displayName}…") {
+      val ok = runBusy(if (applyToAll) "Removing shadows & enhancing all pages…" else "Applying ${filter.displayName}…") {
         val anchor = repository.getPage(pageId) ?: error("Page not found")
         val targets = if (applyToAll) repository.getPages(anchor.documentId) else listOf(anchor)
+        val adjJson = JsonCodec.encodeAdjustments(adjustments)
         for (page in targets) {
           val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 3000) ?: continue
           val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
@@ -375,16 +462,17 @@ class MainViewModel(
           }
           if (base !== orig) orig.recycle()
           val enhanced = withContext(Dispatchers.Default) {
-            ImageEnhancer.applyFilter(base, filter, profile, paperColor)
+            ImageEnhancer.applyFilter(base, filter, profile, adjustments)
           }
           if (enhanced.bitmap !== base) base.recycle()
-          repository.saveProcessedPage(page.id, enhanced.bitmap, filter, profile)
+          repository.saveProcessedPage(page.id, enhanced.bitmap, filter, profile, adjustmentsJson = adjJson)
           enhanced.bitmap.recycle()
         }
         true
       }
       if (ok == true) {
-        emit(if (applyToAll) "Applied ${filter.displayName} to all pages" else "Saved with ${filter.displayName}")
+        refreshStorageStats()
+        emit(if (applyToAll) "Enhanced all pages" else "Saved enhanced page")
         onDone()
       }
     }
@@ -411,6 +499,7 @@ class MainViewModel(
   }
 
   fun deletePage(pageId: String) {
+    pendingCapturedQuads.remove(pageId)
     viewModelScope.launch {
       repository.deletePage(pageId)
       emit("Page removed")
@@ -439,7 +528,12 @@ class MainViewModel(
 
   // --- ID Card Studio (Frozen ISO/IEC 7810 ID-1) ---
 
-  fun stageIdCardOriginal(isFront: Boolean, imageFile: File, onReady: () -> Unit) {
+  fun stageIdCardOriginal(
+    isFront: Boolean,
+    imageFile: File,
+    liveQuad: DocumentQuad? = null,
+    onReady: () -> Unit,
+  ) {
     viewModelScope.launch {
       val updated = runBusy(if (isFront) "Preparing Front side…" else "Preparing Back side…") {
         val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
@@ -447,6 +541,12 @@ class MainViewModel(
         repository.saveIdCardFace(session.id, isFront, imageFile, rectifiedBitmap = null)
       }
       if (updated != null) {
+        val key = if (isFront) "id_front" else "id_back"
+        if (liveQuad != null && DocumentEdgeDetector.isValidConvexQuad(liveQuad)) {
+          pendingCapturedQuads[key] = liveQuad
+        } else {
+          pendingCapturedQuads.remove(key)
+        }
         _activeIdSession.value = updated
         _idSessionExported.value = false
         onReady()
@@ -460,7 +560,14 @@ class MainViewModel(
       val path = if (isFront) session.frontOriginalPath else session.backOriginalPath
       if (path.isNullOrBlank()) return@withContext null
       val bmp = repository.storage.decodeSampledBitmap(path, 2800) ?: return@withContext null
-      bmp to null
+      val key = if (isFront) "id_front" else "id_back"
+      val liveSeed = pendingCapturedQuads[key]
+      val seedQuad = if (liveSeed != null) {
+        withContext(Dispatchers.Default) {
+          DocumentEdgeDetector.reconcileLiveQuad(bmp, liveSeed, DocumentEdgeDetector.DetectionMode.ID_CARD)?.quad
+        }
+      } else null
+      bmp to seedQuad
     }
 
   fun saveIdCardFace(
@@ -481,8 +588,8 @@ class MainViewModel(
         val useQuad = if (quad != null) {
           quad
         } else {
-          val det = DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
-          if (det != null) DocumentEdgeDetector.refineIdCardQuadOrKeep(orig, det.quad) else DocumentQuad.FULL
+          DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)?.quad
+            ?: DocumentQuad.FULL
         }
         val rectified = withContext(Dispatchers.Default) {
           DocumentEdgeDetector.rectifyPerspective(
@@ -499,6 +606,7 @@ class MainViewModel(
         saved
       }
       if (updated != null) {
+        pendingCapturedQuads.remove(if (isFront) "id_front" else "id_back")
         _activeIdSession.value = updated
         _idSessionExported.value = false
         refreshStorageStats()
@@ -794,6 +902,8 @@ class MainViewModel(
         removed.backRectifiedPath,
       ).forEach { runCatching { File(it).delete() } }
     }
+    pendingCapturedQuads.remove("${cardId}_front")
+    pendingCapturedQuads.remove("${cardId}_back")
     val remaining = _idCards.value.filterNot { it.id == cardId }
       .mapIndexed { idx, item -> item.copy(number = idx + 1) }
     _idCards.value = remaining
@@ -819,7 +929,13 @@ class MainViewModel(
     reconcileIdLayoutState(cards = effectiveIdCards(cards = nextCards))
   }
 
-  fun stageIdCardSlotOriginal(cardId: String, isFront: Boolean, imageFile: File, onReady: () -> Unit) {
+  fun stageIdCardSlotOriginal(
+    cardId: String,
+    isFront: Boolean,
+    imageFile: File,
+    liveQuad: DocumentQuad? = null,
+    onReady: () -> Unit,
+  ) {
     viewModelScope.launch {
       val savedOrigPath = runBusy(if (isFront) "Preparing Front side…" else "Preparing Back side…") {
         val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
@@ -834,6 +950,12 @@ class MainViewModel(
         orig.absolutePath
       }
       if (savedOrigPath != null) {
+        val key = "${cardId}_${if (isFront) "front" else "back"}"
+        if (liveQuad != null && DocumentEdgeDetector.isValidConvexQuad(liveQuad)) {
+          pendingCapturedQuads[key] = liveQuad
+        } else {
+          pendingCapturedQuads.remove(key)
+        }
         _idCards.value = _idCards.value.map { slot ->
           if (slot.id != cardId) slot
           else if (isFront) slot.copy(frontOriginalPath = savedOrigPath)
@@ -851,7 +973,14 @@ class MainViewModel(
       val path = if (isFront) slot.frontOriginalPath else slot.backOriginalPath
       if (path.isNullOrBlank()) return@withContext null
       val bmp = repository.storage.decodeSampledBitmap(path, 2800) ?: return@withContext null
-      bmp to null
+      val key = "${cardId}_${if (isFront) "front" else "back"}"
+      val liveSeed = pendingCapturedQuads[key]
+      val seedQuad = if (liveSeed != null) {
+        withContext(Dispatchers.Default) {
+          DocumentEdgeDetector.reconcileLiveQuad(bmp, liveSeed, DocumentEdgeDetector.DetectionMode.ID_CARD)?.quad
+        }
+      } else null
+      bmp to seedQuad
     }
 
   fun saveIdCardSlotFace(
@@ -875,8 +1004,8 @@ class MainViewModel(
         val useQuad = if (quad != null) {
           quad
         } else {
-          val det = DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
-          if (det != null) DocumentEdgeDetector.refineIdCardQuadOrKeep(orig, det.quad) else DocumentQuad.FULL
+          DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)?.quad
+            ?: DocumentQuad.FULL
         }
         val rectified = withContext(Dispatchers.Default) {
           DocumentEdgeDetector.rectifyPerspective(
@@ -895,6 +1024,7 @@ class MainViewModel(
         rectFile.absolutePath
       }
       if (resultPath != null) {
+        pendingCapturedQuads.remove("${cardId}_${if (isFront) "front" else "back"}")
         _idCards.value = _idCards.value.map { slot ->
           if (slot.id != cardId) slot
           else if (isFront) slot.copy(frontRectifiedPath = resultPath)
@@ -1126,6 +1256,7 @@ class MainViewModel(
     share: Boolean = false,
     shareToWhatsApp: Boolean = false,
     print: Boolean = false,
+    onSavedToSafRequest: ((File) -> Unit)? = null,
   ) {
     viewModelScope.launch {
       var exportedIsLandscape = options.forceLandscape
@@ -1173,8 +1304,14 @@ class MainViewModel(
           if (imgs.isNotEmpty() && options.orientationAuto) {
             exportedIsLandscape = imgs.first().bitmap.width > imgs.first().bitmap.height
           }
-          withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(rawOut, imgs, options) }
+          val perPageLines = imgs.map { it.invisibleTextLines }
+          val hasUnicodeText = options.includeSearchableText && perPageLines.any { PdfToolkit.hasNonAsciiText(it) }
+          val writeImgs = if (hasUnicodeText) imgs.map { it.copy(invisibleTextLines = emptyList()) } else imgs
+          withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(rawOut, writeImgs, options) }
           imgs.forEach { it.bitmap.recycle() }
+          if (hasUnicodeText) {
+            PdfToolkit.attachUnicodeSearchableTextLayer(getApplication(), rawOut, rawOut, perPageLines)
+          }
         }
 
         if (!password.isNullOrBlank()) {
@@ -1203,6 +1340,7 @@ class MainViewModel(
           )
           shareToWhatsApp -> repository.storage.shareFileToWhatsApp(outFile, "application/pdf", "Share via WhatsApp")
           share -> repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share PDF")
+          onSavedToSafRequest != null -> onSavedToSafRequest(outFile)
           else -> emit("Saved ${outFile.name}")
         }
       }
@@ -1294,7 +1432,11 @@ class MainViewModel(
     }
   }
 
-  fun exportPdfToImages(documentId: String) {
+  fun exportPdfToImages(
+    documentId: String,
+    action: ExportAction = ExportAction.SAVE_TO_FILES,
+    onSavedToSafRequest: ((List<File>) -> Unit)? = null,
+  ) {
     viewModelScope.launch {
       val files = runBusy("Rendering pages to images…") {
         val doc = repository.getDocument(documentId) ?: error("Document not found")
@@ -1306,7 +1448,10 @@ class MainViewModel(
           val imgs = pages.mapNotNull { p ->
             val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
             val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@mapNotNull null
-            PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT)
+            val rotated = if (p.processedPath == null && p.rotationDegrees != 0) {
+              rotateBitmapIfNeeded(bmp, p.rotationDegrees)
+            } else bmp
+            PrecisionPdfWriter.PageImage(rotated, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT)
           }
           withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(temp, imgs) }
           imgs.forEach { it.bitmap.recycle() }
@@ -1316,8 +1461,39 @@ class MainViewModel(
         PdfToolkit.exportPdfToImages(pdfFile, dir, repository.storage, dpiScale = 2.0f, asPng = false)
       }
       if (files != null) {
-        emit("Exported ${files.size} image(s) to private exports/")
+        if (files.isEmpty()) {
+          emit("No images could be rendered from this document", isError = true)
+          return@launch
+        }
+        when (action) {
+          ExportAction.SHARE -> repository.storage.shareFilesViaSheets(files, "image/jpeg", "Share Images")
+          ExportAction.WHATSAPP -> repository.storage.shareFilesToWhatsApp(files, "image/jpeg", "Share Images via WhatsApp")
+          ExportAction.SAVE_TO_FILES -> {
+            if (onSavedToSafRequest != null) onSavedToSafRequest(files)
+            else emit("Exported ${files.size} image(s) to private exports/")
+          }
+        }
       }
+    }
+  }
+
+  fun copyExportToSaf(source: File, destinationUri: Uri, label: String = source.name) {
+    viewModelScope.launch {
+      val ok = runBusy("Saving $label to Files…") {
+        repository.storage.exportFileToSaf(source, destinationUri)
+      }
+      if (ok == true) emit("Saved $label to selected folder")
+      else emit("Could not write $label to selected location", isError = true)
+    }
+  }
+
+  fun copyExportsToSafTree(files: List<File>, treeUri: Uri, mimeType: String) {
+    viewModelScope.launch {
+      val savedCount = runBusy("Saving ${files.size} file(s) to folder…") {
+        repository.storage.exportFilesToSafTree(files, treeUri, mimeType)
+      } ?: 0
+      if (savedCount > 0) emit("Saved $savedCount of ${files.size} image(s) to selected folder")
+      else emit("Could not save images to selected folder", isError = true)
     }
   }
 
@@ -1330,47 +1506,86 @@ class MainViewModel(
     }
   }
 
-  fun exportTranscript(documentId: String, format: String, share: Boolean = true) {
+  fun exportTranscript(
+    documentId: String,
+    format: String,
+    share: Boolean = true,
+    shareToWhatsApp: Boolean = false,
+    onSavedToSafRequest: ((File, String) -> Unit)? = null,
+  ) {
     viewModelScope.launch {
       val out = runBusy("Exporting $format…") {
         val doc = repository.getDocument(documentId) ?: error("Document not found")
         val pages = repository.getPages(documentId)
-        val textPages = pages.mapIndexed { idx, p ->
-          DocxExporter.TextPage(
-            title = if (pages.size > 1) "Page ${idx + 1}" else "",
-            body = p.ocrTranscript.orEmpty(),
-          )
+        val originalPdf = doc.originalPdfPath?.let { File(it) }?.takeIf { it.exists() }
+        val textPages = if (pages.isNotEmpty()) {
+          pages.mapIndexed { idx, p ->
+            DocxExporter.TextPage(
+              title = if (pages.size > 1) "Page ${idx + 1}" else "",
+              body = p.ocrTranscript.orEmpty(),
+            )
+          }
+        } else if (originalPdf != null && (format == "TXT" || format == "DOCX")) {
+          val extracted = PdfToolkit.extractEmbeddedTextByPage(originalPdf)
+          if (extracted.isEmpty() || extracted.all { it.isBlank() }) {
+            error("No embedded text found in this PDF to export as $format")
+          }
+          extracted.mapIndexed { idx, body ->
+            DocxExporter.TextPage(
+              title = if (extracted.size > 1) "Page ${idx + 1}" else "",
+              body = body,
+            )
+          }
+        } else {
+          emptyList()
         }
         val base = safeFileBase(doc.title)
         when (format) {
           "TXT" -> {
+            if (textPages.isEmpty()) error("No text available to export")
             val file = File(repository.storage.exportsDir(), "$base.txt")
             withContext(Dispatchers.IO) { DocxExporter.writePlainText(file, textPages) }
             Triple(file, "text/plain", "Share TXT")
           }
           "DOCX" -> {
+            if (textPages.isEmpty()) error("No text available to export")
             val file = File(repository.storage.exportsDir(), "$base.docx")
             withContext(Dispatchers.IO) { DocxExporter.writeDocx(file, doc.title, textPages) }
             Triple(file, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Share DOCX")
           }
           else -> {
-            val imgs = pages.mapNotNull { p ->
-              val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
-              val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@mapNotNull null
-              val lines = p.ocrTranscript?.lines()?.filter { it.isNotBlank() } ?: emptyList()
-              PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT, lines)
-            }
             val file = File(repository.storage.exportsDir(), "${base}_searchable.pdf")
-            withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(file, imgs) }
-            imgs.forEach { it.bitmap.recycle() }
+            if (pages.isEmpty() && originalPdf != null) {
+              withContext(Dispatchers.IO) { originalPdf.copyTo(file, overwrite = true) }
+            } else {
+              val imgs = pages.mapNotNull { p ->
+                val path = p.processedPath?.takeIf { File(it).exists() } ?: p.originalPath
+                val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@mapNotNull null
+                val lines = p.ocrTranscript?.lines()?.filter { it.isNotBlank() } ?: emptyList()
+                PrecisionPdfWriter.PageImage(bmp, IdCardSpec.A4_WIDTH_PT, IdCardSpec.A4_HEIGHT_PT, lines)
+              }
+              if (imgs.isEmpty()) error("No pages available to export")
+              val perPageLines = imgs.map { it.invisibleTextLines }
+              val hasUnicodeText = perPageLines.any { PdfToolkit.hasNonAsciiText(it) }
+              val writeImgs = if (hasUnicodeText) imgs.map { it.copy(invisibleTextLines = emptyList()) } else imgs
+              withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(file, writeImgs) }
+              imgs.forEach { it.bitmap.recycle() }
+              if (hasUnicodeText) {
+                PdfToolkit.attachUnicodeSearchableTextLayer(getApplication(), file, file, perPageLines)
+              }
+            }
             if (PdfToolkit.validatePdfReadable(file) <= 0) error("Searchable PDF failed verification")
             Triple(file, "application/pdf", "Share Searchable PDF")
           }
         }
       }
       if (out != null) {
-        emit("Exported ${out.first.name}")
-        if (share) repository.storage.shareFileViaSheets(out.first, out.second, out.third)
+        when {
+          shareToWhatsApp -> repository.storage.shareFileToWhatsApp(out.first, out.second, out.third)
+          share -> repository.storage.shareFileViaSheets(out.first, out.second, out.third)
+          onSavedToSafRequest != null -> onSavedToSafRequest(out.first, out.second)
+          else -> emit("Exported ${out.first.name}")
+        }
       }
     }
   }
@@ -1395,9 +1610,89 @@ class MainViewModel(
         val nonEmpty = extracted.count { it.isNotBlank() }
         emit(
           if (nonEmpty > 0) "Extracted text from $nonEmpty page(s) offline"
-          else "No embedded text found — scanned pages need manual transcript or future OCR weights"
+          else "No embedded text found — tap Recognize Text below to run offline OCR"
         )
         onDone(extracted)
+      }
+    }
+  }
+
+  /**
+   * Runs real 100% offline Tesseract4Android OCR on a single scanned page and persists the
+   * recognized text locally in Room so Copy, TXT, DOCX, and Searchable PDF use it immediately.
+   */
+  fun runPageOcr(
+    pageId: String,
+    language: OcrLanguage,
+    autoDewarp: Boolean = true,
+    onDone: (OcrResult) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      val result = runBusy("Recognizing text (${language.displayName})…") {
+        val page = repository.getPage(pageId) ?: error("Page not found")
+        val path = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
+        val bmp = repository.storage.decodeSampledBitmap(path, 2200)
+          ?: error("Could not read page image from device")
+        try {
+          val ocr = OfflineOcrEngine.recognizeBitmap(
+            context = getApplication(),
+            sourceBitmap = bmp,
+            language = language,
+            autoDewarp = autoDewarp,
+          )
+          repository.updatePageOcrTranscript(page.id, ocr.text)
+          ocr
+        } finally {
+          if (!bmp.isRecycled) bmp.recycle()
+        }
+      }
+      if (result != null) {
+        val msg = if (result.text.isNotBlank()) {
+          "OCR complete (${result.meanConfidence}% confidence) • saved locally"
+        } else {
+          "No readable text detected — try Magic Color or Flatten first"
+        }
+        emit(msg)
+        onDone(result)
+      }
+    }
+  }
+
+  /** Runs real 100% offline OCR sequentially across every page in a document. */
+  fun runDocumentOcr(
+    documentId: String,
+    language: OcrLanguage,
+    autoDewarp: Boolean = true,
+    onDone: (Map<String, OcrResult>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      val results = runBusy("Recognizing all pages (${language.displayName})…") {
+        val pages = repository.getPages(documentId)
+        if (pages.isEmpty()) error("No scanned pages found in this document")
+        val map = LinkedHashMap<String, OcrResult>(pages.size)
+        pages.forEachIndexed { idx, page ->
+          _busyLabel.value = "OCR page ${idx + 1} of ${pages.size} (${language.displayName})…"
+          val path = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
+          val bmp = repository.storage.decodeSampledBitmap(path, 2200) ?: return@forEachIndexed
+          try {
+            val ocr = OfflineOcrEngine.recognizeBitmap(
+              context = getApplication(),
+              sourceBitmap = bmp,
+              language = language,
+              autoDewarp = autoDewarp,
+            )
+            repository.updatePageOcrTranscript(page.id, ocr.text)
+            map[page.id] = ocr
+          } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+          }
+        }
+        map
+      }
+      if (results != null) {
+        val nonEmpty = results.values.count { it.text.isNotBlank() }
+        emit("Recognized text on $nonEmpty of ${results.size} page(s) offline")
+        onDone(results)
       }
     }
   }
@@ -1496,6 +1791,24 @@ class MainViewModel(
       if (outFile != null) {
         refreshStorageStats()
         repository.storage.shareFileViaSheets(outFile, "text/plain", "Share Offline Audit Report")
+      }
+    }
+  }
+
+  /** Exports full open-source licenses, copyright attributions, bundled font notices, and offline SBOM. */
+  fun exportOpenSourceNotices() {
+    viewModelScope.launch {
+      val outFile = runBusy("Exporting open-source notices…") {
+        val file = File(repository.storage.exportsDir(), "ClearScan_OpenSource_Notices.txt")
+        withContext(Dispatchers.IO) {
+          file.writeText(com.example.core.util.OpenSourceLicenses.toPlainTextNotices(), Charsets.UTF_8)
+        }
+        repository.recordExportJob(null, "OPEN_SOURCE_NOTICES", "SUCCEEDED", file.absolutePath)
+        file
+      }
+      if (outFile != null) {
+        refreshStorageStats()
+        repository.storage.shareFileViaSheets(outFile, "text/plain", "Share Open-Source Notices")
       }
     }
   }

@@ -43,6 +43,7 @@ googleid = "1.1.1"
 opencv = "4.13.0"
 pdfboxAndroid = "2.0.27.0"
 zxingCore = "3.5.4"
+tesseract4android = "4.9.0"
 
 
 [libraries]
@@ -100,6 +101,7 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 opencv = { group = "org.opencv", name = "opencv", version.ref = "opencv" }
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
+tesseract4android = { group = "cz.adaptech.tesseract4android", name = "tesseract4android", version.ref = "tesseract4android" }
 
 
 [plugins]

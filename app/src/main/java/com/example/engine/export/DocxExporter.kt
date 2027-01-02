@@ -8,6 +8,7 @@ import java.util.zip.ZipOutputStream
 /**
  * Offline ECMA-376 OOXML (.docx) and plain-text (.txt) exporter built with Android ZipOutputStream.
  * Zero Apache POI / java.awt / docx4j compatibility risks.
+ * Full Arabic / Hebrew RTL support via `<w:bidi/>`, `<w:rtl/>`, right alignment, and complex-script fonts.
  */
 object DocxExporter {
 
@@ -25,7 +26,7 @@ object DocxExporter {
     outputFile.writeText(content, Charsets.UTF_8)
   }
 
-  /** Creates a standards-compliant minimal OOXML .docx archive opening cleanly in Word / LibreOffice / Docs. */
+  /** Creates a standards-compliant OOXML .docx archive with automatic Arabic RTL paragraph direction. */
   fun writeDocx(outputFile: File, documentTitle: String, pages: List<TextPage>) {
     outputFile.parentFile?.mkdirs()
     val temp = File(outputFile.parentFile, ".tmp_${outputFile.name}")
@@ -54,11 +55,20 @@ object DocxExporter {
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
-    <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr>
+    <w:rPr>
+      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/>
+      <w:sz w:val="22"/>
+      <w:szCs w:val="22"/>
+    </w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading1">
     <w:name w:val="heading 1"/>
-    <w:rPr><w:b/><w:sz w:val="32"/><w:color w:val="0D4F4F"/></w:rPr>
+    <w:rPr>
+      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/>
+      <w:b/><w:bCs/>
+      <w:sz w:val="32"/><w:szCs w:val="32"/>
+      <w:color w:val="0D4F4F"/>
+    </w:rPr>
   </w:style>
 </w:styles>"""
 
@@ -67,8 +77,9 @@ object DocxExporter {
   <w:defaultTabStop w:val="720"/>
 </w:settings>"""
 
+    val docHasRtl = hasRtlScript(documentTitle) || pages.any { hasRtlScript(it.body) }
     val bodyXml = buildString {
-      append("""<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${xmlEscape(documentTitle)}</w:t></w:r></w:p>""")
+      append(buildParagraphXml(documentTitle, styleId = "Heading1", forceRtl = hasRtlScript(documentTitle)))
       pages.forEachIndexed { idx, page ->
         if (idx > 0) {
           append("""<w:p><w:r><w:br w:type="page"/></w:r></w:p>""")
@@ -78,13 +89,18 @@ object DocxExporter {
           append("""<w:p><w:r><w:t xml:space="preserve">(No transcript entered for Page ${idx + 1})</w:t></w:r></w:p>""")
         } else {
           lines.forEach { line ->
-            val safe = xmlEscape(line)
-            append("""<w:p><w:r><w:t xml:space="preserve">$safe</w:t></w:r></w:p>""")
+            if (line.isBlank()) {
+              append("""<w:p/>""")
+            } else {
+              val rtl = hasRtlScript(line)
+              append(buildParagraphXml(line, styleId = null, forceRtl = rtl))
+            }
           }
         }
       }
       // A4 portrait page size in twips (210x297 mm -> 11906 x 16838 twips)
-      append("""<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>""")
+      val bidiSect = if (docHasRtl) "<w:bidi/>" else ""
+      append("""<w:sectPr>$bidiSect<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>""")
     }
 
     val documentXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -106,6 +122,38 @@ object DocxExporter {
       temp.copyTo(outputFile, overwrite = true)
       temp.delete()
     }
+  }
+
+  /**
+   * Builds a single OOXML `<w:p>` paragraph with automatic BiDi / RTL properties
+   * when Arabic or other RTL script characters are detected.
+   */
+  internal fun buildParagraphXml(text: String, styleId: String?, forceRtl: Boolean): String {
+    val safe = xmlEscape(text)
+    val pPr = buildString {
+      if (styleId != null) append("""<w:pStyle w:val="$styleId"/>""")
+      if (forceRtl) append("""<w:bidi/><w:jc w:val="right"/>""")
+    }
+    val pPrXml = if (pPr.isNotEmpty()) "<w:pPr>$pPr</w:pPr>" else ""
+    val rPrXml = if (forceRtl) """<w:rPr><w:rFonts w:cs="Arial"/><w:rtl/></w:rPr>""" else ""
+    return """<w:p>$pPrXml<w:r>$rPrXml<w:t xml:space="preserve">$safe</w:t></w:r></w:p>"""
+  }
+
+  /** Returns true if [text] contains Arabic, Persian, Urdu, Syriac, or Hebrew RTL script characters. */
+  internal fun hasRtlScript(text: String): Boolean {
+    for (ch in text) {
+      val code = ch.code
+      if (code in 0x0590..0x05FF || // Hebrew
+        code in 0x0600..0x06FF ||   // Arabic
+        code in 0x0750..0x077F ||   // Arabic Supplement
+        code in 0x08A0..0x08FF ||   // Arabic Extended-A
+        code in 0xFB50..0xFDFF ||   // Arabic Presentation Forms-A
+        code in 0xFE70..0xFEFF      // Arabic Presentation Forms-B
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
   private fun putEntry(zip: ZipOutputStream, name: String, content: String) {

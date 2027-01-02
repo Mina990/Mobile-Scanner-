@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -261,6 +262,70 @@ class StorageManager(private val context: Context) {
     }
   }
 
+  /** Copies multiple files into scoped cacheDir/shared/ and launches Android Sharesheet. */
+  fun shareFilesViaSheets(files: List<File>, mimeType: String, title: String) {
+    if (files.isEmpty()) return
+    if (files.size == 1) {
+      shareFileViaSheets(files.first(), mimeType, title)
+      return
+    }
+    val uris = ArrayList<Uri>(files.size)
+    var clip: ClipData? = null
+    files.forEach { file ->
+      val safeName = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+      val tempShare = File(sharedCacheRoot, safeName)
+      file.copyTo(tempShare, overwrite = true)
+      val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempShare)
+      uris.add(uri)
+      if (clip == null) clip = ClipData.newRawUri(safeName, uri)
+      else clip?.addItem(ClipData.Item(uri))
+    }
+    val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+      type = mimeType
+      putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+      clipData = clip
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(intent, title).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(chooser)
+  }
+
+  /** Shares multiple files directly to WhatsApp if installed, falling back to Android Sharesheet. */
+  fun shareFilesToWhatsApp(files: List<File>, mimeType: String, title: String) {
+    if (files.isEmpty()) return
+    if (files.size == 1) {
+      shareFileToWhatsApp(files.first(), mimeType, title)
+      return
+    }
+    val uris = ArrayList<Uri>(files.size)
+    var clip: ClipData? = null
+    files.forEach { file ->
+      val safeName = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+      val tempShare = File(sharedCacheRoot, safeName)
+      file.copyTo(tempShare, overwrite = true)
+      val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempShare)
+      uris.add(uri)
+      if (clip == null) clip = ClipData.newRawUri(safeName, uri)
+      else clip?.addItem(ClipData.Item(uri))
+    }
+    val waIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+      type = mimeType
+      putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+      clipData = clip
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      setPackage("com.whatsapp")
+    }
+    val resolved = context.packageManager.resolveActivity(waIntent, 0)
+    if (resolved != null) {
+      context.startActivity(waIntent)
+    } else {
+      shareFilesViaSheets(files, mimeType, title)
+    }
+  }
+
   /** Copies a local export file into a user-chosen SAF destination URI. */
   suspend fun exportFileToSaf(source: File, destinationUri: Uri): Boolean =
     withContext(Dispatchers.IO) {
@@ -268,6 +333,27 @@ class StorageManager(private val context: Context) {
         FileInputStream(source).use { input -> input.copyTo(out) }
         true
       } ?: false
+    }
+
+  /** Copies multiple local export files into a user-chosen SAF directory tree (OpenDocumentTree). */
+  suspend fun exportFilesToSafTree(files: List<File>, treeUri: Uri, mimeType: String): Int =
+    withContext(Dispatchers.IO) {
+      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+      val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+      var saved = 0
+      for (file in files) {
+        val created = runCatching {
+          DocumentsContract.createDocument(context.contentResolver, parentUri, mimeType, file.name)
+        }.getOrNull() ?: continue
+        val ok = runCatching {
+          context.contentResolver.openOutputStream(created)?.use { out ->
+            FileInputStream(file).use { input -> input.copyTo(out) }
+            true
+          } ?: false
+        }.getOrDefault(false)
+        if (ok) saved++
+      }
+      saved
     }
 
   fun deleteDocumentFiles(documentId: String) {

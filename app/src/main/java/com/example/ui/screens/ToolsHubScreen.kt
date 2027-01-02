@@ -34,14 +34,19 @@ import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pageview
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Reorder
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -129,7 +135,7 @@ fun ToolsHubScreen(
     ToolTileDef("compress", "Compress", Icons.Rounded.Compress, true) { decorateDialogMode = "Compress PDF" },
     ToolTileDef("reorder", "Reorder", Icons.Rounded.Reorder, true) { pickDoc("Reorder Pages") { onOpenDocument(it) } },
     ToolTileDef("password", "Password", Icons.Rounded.Lock, true) { showPasswordDialog = true },
-    ToolTileDef("unlock", "Unlock PDF", Icons.Rounded.Lock, true) { showUnlockDialog = true },
+    ToolTileDef("unlock", "Unlock PDF", Icons.Rounded.LockOpen, true) { showUnlockDialog = true },
     ToolTileDef("highlight", "Highlight & pen", Icons.Rounded.Draw, true) { pickDoc("Highlight & Draw") { onOpenAnnotateDoc(it) } },
     ToolTileDef("crop", "Crop pages", Icons.Rounded.Crop, true) { pickDoc("Crop Pages") { onOpenCropDoc(it) } },
     ToolTileDef("sign", "Sign", Icons.Rounded.Gesture, true) { pickDoc("Sign Document") { onOpenAnnotateDoc(it) } },
@@ -148,7 +154,7 @@ fun ToolsHubScreen(
     ToolTileDef("qr", "QR reader", Icons.Rounded.QrCodeScanner, false) { onOpenQrReader() },
     ToolTileDef("idcard", "ID card", Icons.Rounded.Badge, false) { onOpenIdCard() },
     ToolTileDef("print", "Print", Icons.Rounded.Print, false) { pickDoc("Print Document") { onOpenPrintDoc(it) } },
-    ToolTileDef("calibration", "ID-1 Ruler", Icons.Rounded.Print, false) { onCalibrationSheet() },
+    ToolTileDef("calibration", "ID-1 Ruler", Icons.Rounded.Straighten, false) { onCalibrationSheet() },
   )
 
   val filteredPdf = remember(searchQuery) {
@@ -237,30 +243,76 @@ fun ToolsHubScreen(
         }
       }
     }
+
+    if (filteredPdf.isEmpty() && filteredImg.isEmpty()) {
+      item {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 36.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            Icons.Rounded.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(36.dp),
+          )
+          Text(
+            text = "No tools match \"$searchQuery\"",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("tools_empty_search_state"),
+          )
+          TextButton(onClick = { searchQuery = "" }) {
+            Text("Clear search")
+          }
+        }
+      }
+    }
   }
 
-  // Merge Dialog (Real PdfBox-Android structural merge!)
+  // Merge Dialog (Real PdfBox-Android structural merge with order numbers!)
   if (showMergeDialog) {
     val selectedIds = remember { mutableStateListOf<String>() }
     AlertDialog(
       onDismissRequest = { showMergeDialog = false },
-      title = { Text("Merge PDFs (PdfBox-Android)") },
+      title = { Text("Merge PDFs (Order = Selection)") },
       text = {
         if (documents.isEmpty()) Text("Scan or import documents first.")
         else LazyColumn(modifier = Modifier.height(260.dp)) {
           items(documents, key = { it.id }) { doc ->
-            val checked = doc.id in selectedIds
+            val orderIdx = selectedIds.indexOf(doc.id)
+            val checked = orderIdx >= 0
             Row(
               modifier = Modifier
                 .fillMaxWidth()
+                .height(52.dp)
                 .clickable { if (checked) selectedIds.remove(doc.id) else selectedIds.add(doc.id) }
-                .padding(vertical = 4.dp),
+                .padding(horizontal = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Checkbox(checked = checked, onCheckedChange = { if (it) selectedIds.add(doc.id) else selectedIds.remove(doc.id) })
               Column(modifier = Modifier.weight(1f)) {
-                Text(doc.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                Text(doc.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${doc.pageCount} page(s)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+              }
+              if (checked) {
+                Box(
+                  modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = "${orderIdx + 1}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                  )
+                }
               }
             }
           }
@@ -277,11 +329,21 @@ fun ToolsHubScreen(
     )
   }
 
-  // Split Dialog (Real PdfBox-Android structural split with document selector!)
+  // Split Dialog (Real PdfBox-Android structural split with live range validation!)
   if (showSplitDialog) {
     var selectedDoc by remember { mutableStateOf(documents.firstOrNull()) }
     var startPage by remember { mutableStateOf("1") }
-    var endPage by remember(selectedDoc?.id) { mutableStateOf(selectedDoc?.pageCount?.toString() ?: "1") }
+    var endPage by remember(selectedDoc?.id) { mutableStateOf(selectedDoc?.pageCount?.coerceAtLeast(1)?.toString() ?: "1") }
+    val maxPages = selectedDoc?.pageCount?.coerceAtLeast(1) ?: 1
+    val sNum = startPage.toIntOrNull()
+    val eNum = endPage.toIntOrNull()
+    val rangeError = when {
+      selectedDoc == null -> null
+      sNum == null || eNum == null -> "Enter valid page numbers"
+      sNum < 1 || eNum > maxPages -> "Range must be within 1–$maxPages"
+      sNum > eNum -> "Start page cannot exceed end page"
+      else -> null
+    }
     AlertDialog(
       onDismissRequest = { showSplitDialog = false },
       title = { Text("Split PDF Pages") },
@@ -290,19 +352,36 @@ fun ToolsHubScreen(
         else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           TargetDocSelector(documents = documents, selectedDoc = selectedDoc, onSelect = { selectedDoc = it })
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(value = startPage, onValueChange = { startPage = it }, label = { Text("From") }, modifier = Modifier.weight(1f), singleLine = true)
-            OutlinedTextField(value = endPage, onValueChange = { endPage = it }, label = { Text("To") }, modifier = Modifier.weight(1f), singleLine = true)
+            OutlinedTextField(
+              value = startPage,
+              onValueChange = { startPage = it.filter(Char::isDigit) },
+              label = { Text("From") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              isError = rangeError != null,
+              modifier = Modifier.weight(1f),
+              singleLine = true,
+            )
+            OutlinedTextField(
+              value = endPage,
+              onValueChange = { endPage = it.filter(Char::isDigit) },
+              label = { Text("To (max $maxPages)") },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+              isError = rangeError != null,
+              modifier = Modifier.weight(1f),
+              singleLine = true,
+            )
+          }
+          if (rangeError != null) {
+            Text(rangeError, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
           }
         }
       },
       confirmButton = {
         TextButton(
-          enabled = selectedDoc != null,
+          enabled = selectedDoc != null && rangeError == null && sNum != null && eNum != null,
           onClick = {
             val doc = selectedDoc ?: return@TextButton
-            val s = startPage.toIntOrNull()?.coerceIn(1, doc.pageCount.coerceAtLeast(1)) ?: 1
-            val e = endPage.toIntOrNull()?.coerceIn(s, doc.pageCount.coerceAtLeast(1)) ?: s
-            onSplitDocument(doc.id, s, e)
+            onSplitDocument(doc.id, sNum ?: 1, eNum ?: 1)
             showSplitDialog = false
           },
           modifier = Modifier.testTag("tool_split_confirm"),
@@ -312,14 +391,16 @@ fun ToolsHubScreen(
     )
   }
 
-  // Header/Footer/Page Numbers/Watermark/Compress Dialog with document selector
+  // Dedicated Compress vs Decorate (Header/Footer/Page Numbers/Watermark) Dialog
   decorateDialogMode?.let { modeTitle ->
+    val isCompressOnly = modeTitle == "Compress PDF"
     var selectedDoc by remember { mutableStateOf(documents.firstOrNull()) }
     var watermark by remember { mutableStateOf("") }
     var header by remember { mutableStateOf("") }
     var footer by remember { mutableStateOf("") }
-    var addNumbers by remember(modeTitle) { mutableStateOf(modeTitle != "Compress PDF") }
-    var jpegQ by remember(modeTitle) { mutableFloatStateOf(if (modeTitle == "Compress PDF") 65f else 85f) }
+    var addNumbers by remember(modeTitle) { mutableStateOf(!isCompressOnly) }
+    var grayscale by remember(modeTitle) { mutableStateOf(false) }
+    var jpegQ by remember(modeTitle) { mutableFloatStateOf(if (isCompressOnly) 62f else 85f) }
     AlertDialog(
       onDismissRequest = { decorateDialogMode = null },
       title = { Text(modeTitle) },
@@ -327,15 +408,33 @@ fun ToolsHubScreen(
         if (selectedDoc == null) Text("No documents available yet.")
         else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           TargetDocSelector(documents = documents, selectedDoc = selectedDoc, onSelect = { selectedDoc = it })
-          OutlinedTextField(value = watermark, onValueChange = { watermark = it }, label = { Text("Watermark (optional)") }, singleLine = true)
-          OutlinedTextField(value = header, onValueChange = { header = it }, label = { Text("Header (optional)") }, singleLine = true)
-          OutlinedTextField(value = footer, onValueChange = { footer = it }, label = { Text("Footer (optional)") }, singleLine = true)
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Page numbers (X of Y)", style = MaterialTheme.typography.bodySmall)
-            Switch(checked = addNumbers, onCheckedChange = { addNumbers = it })
+          if (isCompressOnly) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              listOf("Max" to 48f, "Balanced" to 65f, "Light" to 82f).forEach { (lbl, q) ->
+                FilterChip(
+                  selected = kotlin.math.abs(jpegQ - q) < 4f,
+                  onClick = { jpegQ = q },
+                  label = { Text(lbl) },
+                )
+              }
+            }
+            Text("JPEG quality: ${jpegQ.toInt()}% (lower = smaller file)", style = MaterialTheme.typography.labelSmall)
+            Slider(value = jpegQ, onValueChange = { jpegQ = it }, valueRange = 45f..92f)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+              Text("Convert to grayscale (smaller)", style = MaterialTheme.typography.bodySmall)
+              Switch(checked = grayscale, onCheckedChange = { grayscale = it })
+            }
+          } else {
+            OutlinedTextField(value = watermark, onValueChange = { watermark = it }, label = { Text("Watermark (optional)") }, singleLine = true)
+            OutlinedTextField(value = header, onValueChange = { header = it }, label = { Text("Header (optional)") }, singleLine = true)
+            OutlinedTextField(value = footer, onValueChange = { footer = it }, label = { Text("Footer (optional)") }, singleLine = true)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+              Text("Page numbers (X of Y)", style = MaterialTheme.typography.bodySmall)
+              Switch(checked = addNumbers, onCheckedChange = { addNumbers = it })
+            }
+            Text("Image quality: ${jpegQ.toInt()}%", style = MaterialTheme.typography.labelSmall)
+            Slider(value = jpegQ, onValueChange = { jpegQ = it }, valueRange = 45f..96f)
           }
-          Text("Image quality: ${jpegQ.toInt()}%", style = MaterialTheme.typography.labelSmall)
-          Slider(value = jpegQ, onValueChange = { jpegQ = it }, valueRange = 45f..96f)
         }
       },
       confirmButton = {
@@ -346,11 +445,12 @@ fun ToolsHubScreen(
               onExportPdfWithOptions(
                 doc.id,
                 PrecisionPdfWriter.PdfExportOptions(
-                  addPageNumbers = addNumbers,
-                  watermarkText = watermark.trim().takeIf { it.isNotEmpty() },
-                  headerText = header.trim().takeIf { it.isNotEmpty() },
-                  footerText = footer.trim().takeIf { it.isNotEmpty() },
+                  addPageNumbers = if (isCompressOnly) false else addNumbers,
+                  watermarkText = if (isCompressOnly) null else watermark.trim().takeIf { it.isNotEmpty() },
+                  headerText = if (isCompressOnly) null else header.trim().takeIf { it.isNotEmpty() },
+                  footerText = if (isCompressOnly) null else footer.trim().takeIf { it.isNotEmpty() },
                   jpegQuality = jpegQ.toInt(),
+                  grayscale = if (isCompressOnly) grayscale else false,
                 ),
                 null,
               )
@@ -358,16 +458,18 @@ fun ToolsHubScreen(
             decorateDialogMode = null
           },
           modifier = Modifier.testTag("tool_decorate_confirm"),
-        ) { Text("Export") }
+        ) { Text(if (isCompressOnly) "Compress & Share" else "Export") }
       },
       dismissButton = { TextButton(onClick = { decorateDialogMode = null }) { Text("Cancel") } },
     )
   }
 
-  // Real AES-256 Password Protection Dialog with document selector
+  // Real AES-256 Password Protection Dialog with confirmation check!
   if (showPasswordDialog) {
     var selectedDoc by remember { mutableStateOf(documents.firstOrNull()) }
     var pwd by remember { mutableStateOf("") }
+    var confirmPwd by remember { mutableStateOf("") }
+    val mismatch = confirmPwd.isNotEmpty() && pwd != confirmPwd
     AlertDialog(
       onDismissRequest = { showPasswordDialog = false },
       title = { Text("Lock PDF (AES-256)") },
@@ -383,11 +485,20 @@ fun ToolsHubScreen(
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
           )
+          OutlinedTextField(
+            value = confirmPwd,
+            onValueChange = { confirmPwd = it },
+            label = { Text("Confirm password") },
+            visualTransformation = PasswordVisualTransformation(),
+            isError = mismatch,
+            supportingText = if (mismatch) { { Text("Passwords do not match") } } else null,
+            singleLine = true,
+          )
         }
       },
       confirmButton = {
         TextButton(
-          enabled = selectedDoc != null && pwd.length >= 4,
+          enabled = selectedDoc != null && pwd.length >= 4 && pwd == confirmPwd,
           onClick = {
             selectedDoc?.let { doc ->
               onExportPdfWithOptions(doc.id, PrecisionPdfWriter.PdfExportOptions(), pwd)

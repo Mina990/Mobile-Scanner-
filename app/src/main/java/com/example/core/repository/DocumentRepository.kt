@@ -53,6 +53,25 @@ class DocumentRepository(
     jobDao.markInterruptedJobsFailed(System.currentTimeMillis())
   }
 
+  /** Computes exact on-disk file sizes in bytes for every active document. */
+  suspend fun computeDocumentSizesBytes(docs: List<DocumentEntity>): Map<String, Long> =
+    withContext(Dispatchers.IO) {
+      val map = HashMap<String, Long>(docs.size)
+      for (doc in docs) {
+        val pdfBytes = doc.originalPdfPath?.let { File(it).takeIf(File::exists)?.length() }
+        val total = if (pdfBytes != null && pdfBytes > 0L) {
+          pdfBytes
+        } else {
+          pageDao.getPages(doc.id).sumOf { page ->
+            val activePath = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
+            File(activePath).takeIf(File::exists)?.length() ?: 0L
+          }
+        }
+        map[doc.id] = total
+      }
+      map
+    }
+
   private fun defaultScanTitle(prefix: String = "Scan"): String {
     val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
     return "$prefix $stamp"
@@ -237,6 +256,7 @@ class DocumentRepository(
     filterType: FilterType,
     profile: EnhanceProfile,
     cropJson: String? = null,
+    adjustmentsJson: String? = null,
   ) = withContext(Dispatchers.IO) {
     val page = pageDao.getPageById(pageId) ?: return@withContext
     val outFile = File(storage.processedDir(page.documentId), "${pageId}_proc.jpg")
@@ -253,6 +273,7 @@ class DocumentRepository(
       heightPx = bitmap.height,
       filterType = filterType.name,
       enhanceProfile = profile.name,
+      adjustmentsJson = adjustmentsJson ?: page.adjustmentsJson,
       cropJson = cropJson ?: page.cropJson,
     )
     pageDao.upsertPage(updated)

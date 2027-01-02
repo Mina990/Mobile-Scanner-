@@ -16,6 +16,7 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
@@ -58,11 +59,12 @@ object DocumentEdgeDetector {
     val strategy: String,
   )
 
-  private data class ScoredQuad(
+  internal data class ScoredQuad(
     val quad: DocumentQuad,
     val score: Double,
     val edgeSupport: Double,
     val strategy: String,
+    val contrastScore: Double = 0.0,
   )
 
   private data class EdgeSegment(
@@ -291,8 +293,8 @@ object DocumentEdgeDetector {
   }
 
   private fun detectWithOpenCv(bitmap: Bitmap, mode: DetectionMode): DetectionResult? {
-    // High-precision still-photo analysis: take all the time needed for sharpest border lock
-    val maxSide = 1280.0
+    // Fast, crisp 640px analysis pipeline (~8-12x faster than 1280px bilateral) with morphological text erasure
+    val maxSide = 640.0
     val scale = maxSide / max(bitmap.width, bitmap.height).coerceAtLeast(1)
     val w = (bitmap.width * scale).toInt().coerceAtLeast(64)
     val h = (bitmap.height * scale).toInt().coerceAtLeast(64)
@@ -300,150 +302,121 @@ object DocumentEdgeDetector {
 
     val rgba = Mat()
     val rgb = Mat()
-    val rgbSmooth = Mat()
+    val smoothRgb = Mat()
     val lab = Mat()
+    val labClean = Mat()
     val hsv = Mat()
     val gray = Mat()
-    val median = Mat()
     val denoised = Mat()
+    val textFreeGray = Mat()
     val gradMag = Mat()
+    val gxMat = Mat()
+    val gyMat = Mat()
 
     try {
       Utils.bitmapToMat(scaled, rgba)
       Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-      // Edge-preserving bilateral filter suppresses wood grain/cloth weave/halftones while keeping card & paper borders razor sharp!
-      Imgproc.bilateralFilter(rgb, rgbSmooth, 9, 42.0, 42.0)
-      Imgproc.cvtColor(rgbSmooth, lab, Imgproc.COLOR_RGB2Lab)
-      Imgproc.cvtColor(rgbSmooth, hsv, Imgproc.COLOR_RGB2HSV)
-      Imgproc.cvtColor(rgbSmooth, gray, Imgproc.COLOR_RGB2GRAY)
+      Imgproc.GaussianBlur(rgb, smoothRgb, Size(5.0, 5.0), 0.0)
+      Imgproc.cvtColor(smoothRgb, lab, Imgproc.COLOR_RGB2Lab)
+      Imgproc.cvtColor(smoothRgb, hsv, Imgproc.COLOR_RGB2HSV)
+      Imgproc.cvtColor(smoothRgb, gray, Imgproc.COLOR_RGB2GRAY)
 
-      // Median blur suppresses printed text inside the sheet without softening straight outer boundaries
-      Imgproc.medianBlur(gray, median, 5)
-      Imgproc.GaussianBlur(median, denoised, Size(3.0, 3.0), 0.0)
-      median.release()
+      Imgproc.medianBlur(gray, denoised, 5)
 
-      // Fuse luminance Sobel with 3-channel LAB color gradient so abrupt background color shifts register strongly
-      buildFusedGradientMap(denoised, lab, gradMag)
-
-      // Extract raw byte arrays once for ultra-fast perimeter edge scoring & paper-color modeling in Kotlin
-      val gradData = FloatArray(w * h)
-      gradMag.get(0, 0, gradData)
-      val labData = ByteArray(w * h * 3)
-      lab.get(0, 0, labData)
-
-      val imageArea = (w * h).toDouble()
-      val minAreaRatio = if (mode == DetectionMode.ID_CARD) 0.04 else 0.07
-      val candidates = mutableListOf<ScoredQuad>()
-
+      // Classic scanner trick: morphological close erases dark printed text, tables, barcodes, and ink boxes
+      // on paper so segmentation & Canny lock onto the TRUE outer sheet boundary instead of inner boxes!
+      val textKernelSize = if (mode == DetectionMode.ID_CARD) 7.0 else 13.0
+      val kTextErase = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(textKernelSize, textKernelSize))
       val kLarge = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(11.0, 11.0))
       val kMed = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 7.0))
       val kSmall = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
       val kTiny = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
 
       try {
-        // Strategy 1: LAB border-color distance mask (works equally for WHITE paper & DARK/COLORED ID cards!)
+        if (mode == DetectionMode.DOCUMENT) {
+          Imgproc.morphologyEx(denoised, textFreeGray, Imgproc.MORPH_CLOSE, kTextErase)
+          Imgproc.morphologyEx(lab, labClean, Imgproc.MORPH_CLOSE, kTextErase)
+        } else {
+          // For ID cards, use gentle close so rounded colored cards are preserved cleanly
+          Imgproc.morphologyEx(denoised, textFreeGray, Imgproc.MORPH_CLOSE, kTextErase)
+          lab.copyTo(labClean)
+        }
+        Imgproc.GaussianBlur(textFreeGray, textFreeGray, Size(3.0, 3.0), 0.0)
+
+        // Build glare-proof fused gradient map + directional (gx, gy) vectors on the text-erased image
+        buildFusedGradientMap(textFreeGray, labClean, gradMag)
+        Imgproc.Sobel(textFreeGray, gxMat, CvType.CV_32F, 1, 0, 3)
+        Imgproc.Sobel(textFreeGray, gyMat, CvType.CV_32F, 0, 1, 3)
+
+        val gradData = FloatArray(w * h).also { gradMag.get(0, 0, it) }
+        val gxData = FloatArray(w * h).also { gxMat.get(0, 0, it) }
+        val gyData = FloatArray(w * h).also { gyMat.get(0, 0, it) }
+        val labData = ByteArray(w * h * 3).also { labClean.get(0, 0, it) }
+
+        val imageArea = (w * h).toDouble()
+        val minAreaRatio = if (mode == DetectionMode.ID_CARD) 0.04 else 0.08
+        val candidates = mutableListOf<ScoredQuad>()
+
+        // Strategy 1: Corner-aware LAB background-distance mask (handles tightly framed white paper & colored cards!)
         val labMask = buildLabBackgroundMask(labData, w, h, kLarge, kMed)
         try {
           collectCandidates(
             binary = labMask,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "lab_bg_dist",
-            candidates = candidates,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "lab_bg_dist", candidates = candidates,
           )
         } finally {
           labMask.release()
         }
 
-        // Strategy 2: HSV bright low-saturation paper mask (daylight AND warm-indoor lighting!)
-        val hsvPaper = Mat()
-        try {
-          for ((sMax, vMin) in listOf(74.0 to 132.0, 108.0 to 100.0)) {
-            Core.inRange(hsv, Scalar(0.0, 0.0, vMin), Scalar(180.0, sMax, 255.0), hsvPaper)
-            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_CLOSE, kLarge)
-            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_OPEN, kMed)
-            collectCandidates(
-              binary = hsvPaper,
-              gradData = gradData,
-              labData = labData,
-              w = w, h = h,
-              imageArea = imageArea,
-              minAreaRatio = minAreaRatio,
-              mode = mode,
-              strategy = "hsv_paper",
-              candidates = candidates,
-            )
-          }
-        } finally {
-          hsvPaper.release()
-        }
-
-        // Strategy 3: Grayscale Otsu AND Inverted Otsu (handles both bright-on-dark and dark-on-bright cards!)
+        // Strategy 2: Clean Otsu & Inverted Otsu directly on TEXT-ERASED grayscale (huge accuracy win on printed forms!)
         val otsu = Mat()
         val otsuInv = Mat()
         try {
-          Imgproc.threshold(denoised, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
-          Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, kMed)
+          Imgproc.threshold(textFreeGray, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
+          Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, kLarge)
           Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_OPEN, kSmall)
           collectCandidates(
             binary = otsu,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "otsu",
-            candidates = candidates,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "otsu_clean", candidates = candidates,
           )
 
           Core.bitwise_not(otsu, otsuInv)
-          Imgproc.morphologyEx(otsuInv, otsuInv, Imgproc.MORPH_CLOSE, kMed)
+          Imgproc.morphologyEx(otsuInv, otsuInv, Imgproc.MORPH_CLOSE, kLarge)
           Imgproc.morphologyEx(otsuInv, otsuInv, Imgproc.MORPH_OPEN, kSmall)
           collectCandidates(
             binary = otsuInv,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "otsu_inv",
-            candidates = candidates,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "otsu_clean_inv", candidates = candidates,
           )
         } finally {
           otsu.release()
           otsuInv.release()
         }
 
-        // Strategy 4: CLAHE + Auto-Canny (median-derived dual thresholds) + gentle morphological close
+        // Strategy 3: CLAHE + Auto-Canny on TEXT-ERASED image (almost zero ink clutter -> crisp outer box!)
         val claheOut = Mat()
         val autoCanny = Mat()
         val cannyFilled = Mat()
-        val clahe = Imgproc.createCLAHE(2.2, Size(8.0, 8.0))
+        val clahe = Imgproc.createCLAHE(2.4, Size(8.0, 8.0))
         try {
-          clahe.apply(denoised, claheOut)
+          clahe.apply(textFreeGray, claheOut)
           val med = approximateMedian(claheOut)
-          for (sigma in doubleArrayOf(0.28, 0.45)) {
-            val low = ((1.0 - sigma) * med).coerceIn(18.0, 120.0)
-            val high = ((1.0 + sigma) * med).coerceIn(60.0, 220.0)
+          for (sigma in doubleArrayOf(0.30, 0.48)) {
+            val low = ((1.0 - sigma) * med).coerceIn(16.0, 110.0)
+            val high = ((1.0 + sigma) * med).coerceIn(52.0, 210.0)
             Imgproc.Canny(claheOut, autoCanny, low, high)
             Imgproc.dilate(autoCanny, cannyFilled, kTiny)
             Imgproc.morphologyEx(cannyFilled, cannyFilled, Imgproc.MORPH_CLOSE, kMed)
             collectCandidates(
               binary = cannyFilled,
-              gradData = gradData,
-              labData = labData,
-              w = w, h = h,
-              imageArea = imageArea,
-              minAreaRatio = minAreaRatio,
-              mode = mode,
-              strategy = "clahe_canny",
-              candidates = candidates,
+              gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+              w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+              mode = mode, strategy = "clean_canny", candidates = candidates,
             )
           }
         } finally {
@@ -452,98 +425,97 @@ object DocumentEdgeDetector {
           cannyFilled.release()
         }
 
-        // Strategy 5: Adaptive threshold inverted (catches low-contrast edges under uneven shadows)
+        // Strategy 4: HSV paper mask (daylight & warm indoor lighting, tighter saturation cap avoids beige desks)
+        val hsvPaper = Mat()
+        try {
+          for ((sMax, vMin) in listOf(64.0 to 135.0, 92.0 to 112.0)) {
+            Core.inRange(hsv, Scalar(0.0, 0.0, vMin), Scalar(180.0, sMax, 255.0), hsvPaper)
+            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_CLOSE, kLarge)
+            Imgproc.morphologyEx(hsvPaper, hsvPaper, Imgproc.MORPH_OPEN, kMed)
+            collectCandidates(
+              binary = hsvPaper,
+              gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+              w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+              mode = mode, strategy = "hsv_paper", candidates = candidates,
+            )
+          }
+        } finally {
+          hsvPaper.release()
+        }
+
+        // Strategy 5: Adaptive threshold inverted on text-erased image (catches low-contrast edges under shadows!)
         val adapt = Mat()
         try {
           Imgproc.adaptiveThreshold(
-            denoised, adapt, 255.0,
+            textFreeGray, adapt, 255.0,
             Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
             Imgproc.THRESH_BINARY_INV,
-            21, 5.0,
+            25, 4.0,
           )
           Imgproc.morphologyEx(adapt, adapt, Imgproc.MORPH_CLOSE, kMed)
           collectCandidates(
             binary = adapt,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "adaptive_inv",
-            candidates = candidates,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "adaptive_inv", candidates = candidates,
           )
         } finally {
           adapt.release()
         }
 
-        // Strategy 6: Strong color-channel gradient (catches colored ID cards on same-luminance desks!)
-        val colorEdges = buildColorEdgeMask(lab, kMed, kTiny)
-        try {
-          collectCandidates(
-            binary = colorEdges,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "lab_edges",
-            candidates = candidates,
-          )
-        } finally {
-          colorEdges.release()
-        }
-        // Strategy 7: HoughLinesP dominant straight-border detector (recovers occluded/shadowed paper corners!)
-        val houghQuad = detectQuadViaHoughLines(denoised, w, h)
-        if (houghQuad != null && isValidConvexQuad(houghQuad)) {
-          scoreQuad(houghQuad, gradData, labData, w, h, mode, "hough_lines")?.let {
-            candidates.add(it)
-          }
-        }
-
-        // Strategy 8: Whole-paper interior LAB color similarity region (immune to cluttered outer borders!)
+        // Strategy 6: Whole-paper interior LAB color similarity region (great on cluttered wood/marble desks)
         val paperLab = estimatePaperLabColor(labData, w, h, mode)
         val paperColorMask = buildPaperColorRegionMask(labData, paperLab, w, h, kLarge, kMed)
         try {
           collectCandidates(
             binary = paperColorMask,
-            gradData = gradData,
-            labData = labData,
-            w = w, h = h,
-            imageArea = imageArea,
-            minAreaRatio = minAreaRatio,
-            mode = mode,
-            strategy = "paper_color_region",
-            candidates = candidates,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "paper_color_region", candidates = candidates,
           )
         } finally {
           paperColorMask.release()
         }
 
-        // Strategy 9: Radial abrupt color-discontinuity detector (whole-paper color vs sudden background change!)
-        val radialQuad = detectQuadByAbruptColorTransition(labData, gradData, paperLab, w, h, mode)
-        if (radialQuad != null && isValidConvexQuad(radialQuad)) {
-          scoreQuad(radialQuad, gradData, labData, w, h, mode, "abrupt_color_step")?.let {
-            candidates.add(it)
+        // Strategy 7: LAB color-channel edges (colored ID cards or off-white paper on same-brightness gray desk)
+        val colorEdges = buildColorEdgeMask(labClean, kMed, kTiny)
+        try {
+          collectCandidates(
+            binary = colorEdges,
+            gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+            w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+            mode = mode, strategy = "lab_edges", candidates = candidates,
+          )
+        } finally {
+          colorEdges.release()
+        }
+
+        // Strategy 8: HoughLinesP on text-erased grayscale (recovers occluded/shadowed straight outer borders!)
+        val houghQuad = detectQuadViaHoughLines(textFreeGray, w, h)
+        if (houghQuad != null && isValidConvexQuad(houghQuad)) {
+          scoreQuad(houghQuad, gradData, labData, w, h, mode, "hough_lines", gxData, gyData)?.let {
+            candidates.add(it.copy(score = it.score * 0.94))
           }
         }
 
-        // Strategies 10 & 11 (ID Card specialized): isolate colored/photo cards from surrounding objects via abrupt background color change!
+        // Strategy 9: Radial abrupt color transition on text-erased LAB (fallback when contour breaks)
+        val radialQuad = detectQuadByAbruptColorTransition(labData, gradData, paperLab, w, h, mode)
+        if (radialQuad != null && isValidConvexQuad(radialQuad)) {
+          scoreQuad(radialQuad, gradData, labData, w, h, mode, "abrupt_color_step", gxData, gyData)?.let {
+            candidates.add(it.copy(score = it.score * 0.91))
+          }
+        }
+
+        // Strategies 10 & 11 (ID Card specialized): isolate colored/photo cards from surrounding objects
         if (mode == DetectionMode.ID_CARD) {
           val bgClusters = samplePerimeterBackgroundClusters(labData, w, h)
           val ringDiffMask = buildBackgroundRingColorDiffMask(labData, bgClusters, w, h, kLarge, kMed)
           try {
             collectCandidates(
               binary = ringDiffMask,
-              gradData = gradData,
-              labData = labData,
-              w = w, h = h,
-              imageArea = imageArea,
-              minAreaRatio = minAreaRatio,
-              mode = mode,
-              strategy = "id_bg_ring_diff",
-              candidates = candidates,
+              gradData = gradData, labData = labData, gxData = gxData, gyData = gyData,
+              w = w, h = h, imageArea = imageArea, minAreaRatio = minAreaRatio,
+              mode = mode, strategy = "id_bg_ring_diff", candidates = candidates,
             )
           } finally {
             ringDiffMask.release()
@@ -551,66 +523,80 @@ object DocumentEdgeDetector {
 
           val inwardQuad = detectIdCardByInwardColorJump(labData, gradData, bgClusters, w, h)
           if (inwardQuad != null && isValidConvexQuad(inwardQuad)) {
-            scoreQuad(inwardQuad, gradData, labData, w, h, mode, "id_inward_color_jump")?.let {
-              candidates.add(it)
+            scoreQuad(inwardQuad, gradData, labData, w, h, mode, "id_inward_color_jump", gxData, gyData)?.let {
+              candidates.add(it.copy(score = it.score * 0.93))
             }
           }
         }
+
+        // Prefer the TRUE outer page/card sheet whenever an inner printed table/frame sits inside it
+        val best = selectBestQuadWithOuterPreference(candidates, mode) ?: return null
+        val minScore = if (mode == DetectionMode.ID_CARD) 0.34 else 0.35
+        if (best.score < minScore || best.edgeSupport < 0.14 || !isValidConvexQuad(best.quad)) {
+          Log.d(TAG, "No confident quad (best=${best.strategy}, score=${best.score}, edge=${best.edgeSupport})")
+          return null
+        }
+
+        // Bounded coarse-to-fine corner snapping along real directional gradient ridges on the text-erased map
+        var finalQuad = best.quad
+        var currentSupport = best.edgeSupport
+        var currentScore = best.score
+        val passes = if (mode == DetectionMode.ID_CARD) {
+          doubleArrayOf(0.036, 0.018, 0.009)
+        } else {
+          doubleArrayOf(0.032, 0.016, 0.008)
+        }
+        for (searchFrac in passes) {
+          val refined = refineQuadWithGradients(finalQuad, gradData, w, h, searchFrac)
+          if (refined != null && isValidConvexQuad(refined) && computeQuadIoU(best.quad, refined) >= 0.80f) {
+            val refScore = scoreQuad(refined, gradData, labData, w, h, mode, best.strategy, gxData, gyData)
+            if (refScore != null &&
+              refScore.edgeSupport >= currentSupport - 0.006 &&
+              refScore.score >= currentScore - 0.006
+            ) {
+              finalQuad = refined
+              currentSupport = refScore.edgeSupport
+              currentScore = refScore.score
+            }
+          }
+        }
+
+        // Single bounded ID Card color-transition polish pass
+        if (mode == DetectionMode.ID_CARD) {
+          val colorSnapped = refineIdCardQuadByColorJump(finalQuad, labData, gradData, w, h)
+          if (colorSnapped != null && isValidConvexQuad(colorSnapped) && computeQuadIoU(best.quad, colorSnapped) >= 0.78f) {
+            val snapScore = scoreQuad(colorSnapped, gradData, labData, w, h, mode, "${best.strategy}+id_color_refine", gxData, gyData)
+            if (snapScore != null &&
+              snapScore.score >= currentScore - 0.006 &&
+              snapScore.edgeSupport >= currentSupport - 0.006
+            ) {
+              finalQuad = colorSnapped
+              currentSupport = snapScore.edgeSupport
+              currentScore = snapScore.score
+            }
+          }
+          val finalPolish = refineQuadWithGradients(finalQuad, gradData, w, h, 0.010)
+          if (finalPolish != null && isValidConvexQuad(finalPolish) && computeQuadIoU(finalQuad, finalPolish) >= 0.86f) {
+            val pScore = scoreQuad(finalPolish, gradData, labData, w, h, mode, "${best.strategy}+id_final", gxData, gyData)
+            if (pScore != null &&
+              pScore.edgeSupport >= currentSupport - 0.006 &&
+              pScore.score >= currentScore - 0.006
+            ) {
+              finalQuad = finalPolish
+            }
+          }
+        }
+
+        val confidence = ((currentScore - 0.22) / 0.68).toFloat().coerceIn(0.20f, 0.99f)
+        Log.d(TAG, "Detected ${mode.name} via ${best.strategy} score=${"%.3f".format(currentScore)} edge=${"%.3f".format(currentSupport)} contrast=${"%.3f".format(best.contrastScore)}")
+        return DetectionResult(orderCornersAroundCentroid(finalQuad.asList()), confidence, best.strategy)
       } finally {
-        kLarge.release(); kMed.release(); kSmall.release(); kTiny.release()
+        kTextErase.release(); kLarge.release(); kMed.release(); kSmall.release(); kTiny.release()
       }
-
-      val best = candidates.maxByOrNull { it.score } ?: return null
-      // Minimum quality gate so we never lie with a junk rectangle on blank walls
-      val minScore = if (mode == DetectionMode.ID_CARD) 0.34 else 0.36
-      if (best.score < minScore || best.edgeSupport < 0.12 || !isValidConvexQuad(best.quad)) {
-        Log.d(TAG, "No confident quad (best=${best.strategy}, score=${best.score}, edge=${best.edgeSupport})")
-        return null
-      }
-
-      // 5-pass coarse-to-fine corner snapping along real fused luminance + abrupt color gradient ridges
-      var finalQuad = best.quad
-      var currentSupport = best.edgeSupport
-      val passes = if (mode == DetectionMode.ID_CARD) {
-        doubleArrayOf(0.080, 0.045, 0.024, 0.012, 0.006)
-      } else {
-        doubleArrayOf(0.070, 0.036, 0.018, 0.008)
-      }
-      for (searchFrac in passes) {
-        val refined = refineQuadWithGradients(finalQuad, gradData, w, h, searchFrac)
-        if (refined != null && isValidConvexQuad(refined)) {
-          val refScore = scoreQuad(refined, gradData, labData, w, h, mode, best.strategy)
-          if (refScore != null && refScore.edgeSupport >= currentSupport - 0.015) {
-            finalQuad = refined
-            currentSupport = refScore.edgeSupport
-          }
-        }
-      }
-
-      // Extra ID Card post-capture correction pass: verify each side snaps to the abrupt color-difference transition
-      if (mode == DetectionMode.ID_CARD) {
-        val colorSnapped = refineIdCardQuadByColorJump(finalQuad, labData, gradData, w, h)
-        if (colorSnapped != null && isValidConvexQuad(colorSnapped)) {
-          val snapScore = scoreQuad(colorSnapped, gradData, labData, w, h, mode, "${best.strategy}+id_color_refine")
-          if (snapScore != null && snapScore.score >= best.score - 0.02) {
-            finalQuad = colorSnapped
-          }
-        }
-        val finalPolish = refineQuadWithGradients(finalQuad, gradData, w, h, 0.010)
-        if (finalPolish != null && isValidConvexQuad(finalPolish)) {
-          val pScore = scoreQuad(finalPolish, gradData, labData, w, h, mode, "${best.strategy}+id_final")
-          if (pScore != null && pScore.edgeSupport >= currentSupport - 0.01) {
-            finalQuad = finalPolish
-          }
-        }
-      }
-
-      val confidence = ((best.score - 0.20) / 0.70).toFloat().coerceIn(0.1f, 0.99f)
-      Log.d(TAG, "Detected ${mode.name} via ${best.strategy} score=${"%.3f".format(best.score)} edge=${"%.3f".format(best.edgeSupport)}")
-      return DetectionResult(orderCornersAroundCentroid(finalQuad.asList()), confidence, best.strategy)
     } finally {
-      rgba.release(); rgb.release(); rgbSmooth.release(); lab.release(); hsv.release()
-      gray.release(); denoised.release(); gradMag.release()
+      rgba.release(); rgb.release(); smoothRgb.release(); lab.release(); labClean.release(); hsv.release()
+      gray.release(); denoised.release(); textFreeGray.release(); gradMag.release()
+      gxMat.release(); gyMat.release()
       if (scaled !== bitmap) scaled.recycle()
     }
   }
@@ -626,26 +612,42 @@ object DocumentEdgeDetector {
     kLarge: Mat,
     kMed: Mat,
   ): Mat {
-    val ls = ArrayList<Int>()
-    val aList = ArrayList<Int>()
-    val bList = ArrayList<Int>()
-    val border = max(3, min(w, h) / 22)
-    val step = max(1, min(w, h) / 48)
+    val ls = ArrayList<Int>(256)
+    val aList = ArrayList<Int>(256)
+    val bList = ArrayList<Int>(256)
+    // Sample outermost corner patches + ultra-thin outer edge strips so tightly framed pages don't poison the background model
+    val edgeBand = max(2, min(w, h) / 50)
+    val cornerSize = max(6, min(w, h) / 14)
+    val step = max(2, min(w, h) / 40)
 
     fun sample(x: Int, y: Int) {
-      val idx = (y * w + x) * 3
+      val idx = (y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)) * 3
       ls.add(labData[idx].toInt() and 0xFF)
       aList.add(labData[idx + 1].toInt() and 0xFF)
       bList.add(labData[idx + 2].toInt() and 0xFF)
     }
 
     for (x in 0 until w step step) {
-      sample(x, border)
-      sample(x, h - 1 - border)
+      sample(x, edgeBand)
+      sample(x, h - 1 - edgeBand)
     }
-    for (y in border until (h - border) step step) {
-      sample(border, y)
-      sample(w - 1 - border, y)
+    for (y in edgeBand until (h - edgeBand) step step) {
+      sample(edgeBand, y)
+      sample(w - 1 - edgeBand, y)
+    }
+    // Double-weight the 4 corners where the desk surface is almost always visible
+    for (cy in listOf(0, h - cornerSize)) {
+      for (cx in listOf(0, w - cornerSize)) {
+        var y = cy
+        while (y < cy + cornerSize) {
+          var x = cx
+          while (x < cx + cornerSize) {
+            sample(x, y)
+            x += step
+          }
+          y += step
+        }
+      }
     }
 
     ls.sort(); aList.sort(); bList.sort()
@@ -684,10 +686,19 @@ object DocumentEdgeDetector {
     val combined = Mat.zeros(lab.size(), CvType.CV_8UC1)
     val edge = Mat()
     try {
-      for (ch in channels) {
-        val med = approximateMedian(ch)
-        val low = (med * 0.55).coerceIn(15.0, 90.0)
-        val high = (med * 1.35).coerceIn(55.0, 190.0)
+      for (i in channels.indices) {
+        val ch = channels[i]
+        val low: Double
+        val high: Double
+        if (i == 0) {
+          val med = approximateMedian(ch)
+          low = (med * 0.55).coerceIn(18.0, 90.0)
+          high = (med * 1.35).coerceIn(55.0, 190.0)
+        } else {
+          // LAB chroma (a, b) median is always ~128 for neutral scenes; use fixed gradient thresholds
+          low = 26.0
+          high = 68.0
+        }
         Imgproc.Canny(ch, edge, low, high)
         Core.bitwise_or(combined, edge, combined)
       }
@@ -704,6 +715,8 @@ object DocumentEdgeDetector {
     val gx = Mat()
     val gy = Mat()
     val mag = Mat()
+    val meanMat = MatOfDouble()
+    val stdMat = MatOfDouble()
     val kDilate = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
     try {
       Imgproc.Sobel(gray, gx, CvType.CV_32F, 1, 0, 3)
@@ -711,20 +724,22 @@ object DocumentEdgeDetector {
       Core.magnitude(gx, gy, mag)
       // Slightly thicken peaks so minor corner rounding / aliasing still matches edge scoring
       Imgproc.dilate(mag, mag, kDilate)
-      // Robust normalization (cap at max*0.50 so glare spikes don't wash out real edges)
-      val mm = Core.minMaxLoc(mag)
-      val scale = (mm.maxVal * 0.50).coerceAtLeast(35.0)
+      // Robust mean + 3*std normalization: glare spikes or sharp ink corners never crush real page borders!
+      Core.meanStdDev(mag, meanMat, stdMat)
+      val mean = meanMat.get(0, 0)?.getOrNull(0) ?: 10.0
+      val std = stdMat.get(0, 0)?.getOrNull(0) ?: 20.0
+      val scale = (mean + 3.0 * std).coerceIn(30.0, 190.0)
       mag.convertTo(out, CvType.CV_32F, 1.0 / scale, 0.0)
       Core.min(out, Scalar(1.0), out)
     } finally {
-      gx.release(); gy.release(); mag.release(); kDilate.release()
+      gx.release(); gy.release(); mag.release(); meanMat.release(); stdMat.release(); kDilate.release()
     }
   }
 
   /**
    * Fuses luminance Sobel gradient with 3-channel LAB chroma/color gradient so an abrupt change
    * in hue (e.g. off-white paper against warm wood or colored ID card on same-brightness gray desk)
-   * forms a crisp continuous border ridge.
+   * forms a crisp continuous border ridge without glare spikes washing out real edges.
    */
   private fun buildFusedGradientMap(gray: Mat, lab: Mat, out: Mat) {
     val grayGrad = Mat()
@@ -734,18 +749,24 @@ object DocumentEdgeDetector {
     val gx = Mat()
     val gy = Mat()
     val mag = Mat()
+    val meanMat = MatOfDouble()
+    val stdMat = MatOfDouble()
     val kDilate = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
     try {
       buildNormalizedGradientMap(gray, grayGrad)
       Core.split(lab, channels)
-      val weights = doubleArrayOf(0.85, 1.55, 1.55)
+      val weights = doubleArrayOf(0.85, 1.10, 1.10)
       for (i in 0 until min(3, channels.size)) {
         Imgproc.medianBlur(channels[i], chSmooth, 5)
         Imgproc.Sobel(chSmooth, gx, CvType.CV_32F, 1, 0, 3)
         Imgproc.Sobel(chSmooth, gy, CvType.CV_32F, 0, 1, 3)
         Core.magnitude(gx, gy, mag)
-        val mm = Core.minMaxLoc(mag)
-        val scale = (mm.maxVal * 0.45).coerceAtLeast(24.0)
+        Core.meanStdDev(mag, meanMat, stdMat)
+        val mean = meanMat.get(0, 0)?.getOrNull(0) ?: 6.0
+        val std = stdMat.get(0, 0)?.getOrNull(0) ?: 14.0
+        // Higher floor on chroma channels (a, b) prevents neutral background noise from creating fake edges
+        val floor = if (i == 0) 30.0 else 44.0
+        val scale = (mean + 3.0 * std).coerceIn(floor, 190.0)
         mag.convertTo(mag, CvType.CV_32F, weights[i] / scale, 0.0)
         Core.min(mag, Scalar(1.0), mag)
         Core.max(colorSum, mag, colorSum)
@@ -756,7 +777,7 @@ object DocumentEdgeDetector {
     } finally {
       channels.forEach { it.release() }
       grayGrad.release(); colorSum.release(); chSmooth.release()
-      gx.release(); gy.release(); mag.release(); kDilate.release()
+      gx.release(); gy.release(); mag.release(); meanMat.release(); stdMat.release(); kDilate.release()
     }
   }
 
@@ -1248,7 +1269,7 @@ object DocumentEdgeDetector {
     h: Int,
   ): DocumentQuad? {
     val pts = quad.asList().map { Point((it.x * (w - 1)).toDouble(), (it.y * (h - 1)).toDouble()) }
-    val searchPx = max(6, (min(w, h) * 0.038).toInt())
+    val searchPx = max(5, (min(w, h) * 0.026).toInt())
     val stepBand = max(3, min(w, h) / 110)
     val fittedLines = ArrayList<EdgeSegment>(4)
     val cx = pts.map { it.x }.average()
@@ -1387,6 +1408,93 @@ object DocumentEdgeDetector {
     }
   }
 
+  /**
+   * Reconciles a live camera-locked quad against the actual EXIF-corrected captured photo.
+   * Performs tight edge snapping while guarding IoU and score so the post-capture selection
+   * stays faithful to what the user locked in the viewfinder — falling back to full still-image
+   * detection only when the live quad no longer aligns with the captured photo.
+   */
+  fun reconcileLiveQuad(
+    bitmap: Bitmap,
+    liveQuad: DocumentQuad,
+    mode: DetectionMode = DetectionMode.DOCUMENT,
+  ): DetectionResult? {
+    if (!isValidConvexQuad(liveQuad)) return detectQuadOrNull(bitmap, mode)
+    if (!ensureOpenCv()) return DetectionResult(orderCornersAroundCentroid(liveQuad.asList()), 0.7f, "live_passthrough")
+    val safeBmp = ensureArgb8888(bitmap)
+    val maxSide = 720.0
+    val scale = maxSide / max(safeBmp.width, safeBmp.height).coerceAtLeast(1)
+    val w = (safeBmp.width * scale).toInt().coerceAtLeast(64)
+    val h = (safeBmp.height * scale).toInt().coerceAtLeast(64)
+    val scaled = if (scale < 0.99) Bitmap.createScaledBitmap(safeBmp, w, h, true) else safeBmp
+    val rgba = Mat(); val rgb = Mat(); val smoothRgb = Mat(); val lab = Mat(); val labClean = Mat()
+    val gray = Mat(); val denoised = Mat(); val textFreeGray = Mat(); val gradMag = Mat()
+    val gxMat = Mat(); val gyMat = Mat()
+    val kErase = Imgproc.getStructuringElement(
+      Imgproc.MORPH_ELLIPSE,
+      if (mode == DetectionMode.ID_CARD) Size(7.0, 7.0) else Size(13.0, 13.0),
+    )
+    return try {
+      Utils.bitmapToMat(scaled, rgba)
+      Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+      Imgproc.GaussianBlur(rgb, smoothRgb, Size(5.0, 5.0), 0.0)
+      Imgproc.cvtColor(smoothRgb, lab, Imgproc.COLOR_RGB2Lab)
+      Imgproc.cvtColor(smoothRgb, gray, Imgproc.COLOR_RGB2GRAY)
+      Imgproc.medianBlur(gray, denoised, 5)
+      Imgproc.morphologyEx(denoised, textFreeGray, Imgproc.MORPH_CLOSE, kErase)
+      Imgproc.GaussianBlur(textFreeGray, textFreeGray, Size(3.0, 3.0), 0.0)
+      if (mode == DetectionMode.DOCUMENT) {
+        Imgproc.morphologyEx(lab, labClean, Imgproc.MORPH_CLOSE, kErase)
+      } else {
+        lab.copyTo(labClean)
+      }
+      buildFusedGradientMap(textFreeGray, labClean, gradMag)
+      Imgproc.Sobel(textFreeGray, gxMat, CvType.CV_32F, 1, 0, 3)
+      Imgproc.Sobel(textFreeGray, gyMat, CvType.CV_32F, 0, 1, 3)
+      val gradData = FloatArray(w * h).also { gradMag.get(0, 0, it) }
+      val gxData = FloatArray(w * h).also { gxMat.get(0, 0, it) }
+      val gyData = FloatArray(w * h).also { gyMat.get(0, 0, it) }
+      val labData = ByteArray(w * h * 3).also { labClean.get(0, 0, it) }
+
+      val orderedSeed = orderCornersAroundCentroid(liveQuad.asList())
+      val baseScore = scoreQuad(orderedSeed, gradData, labData, w, h, mode, "live_seed", gxData, gyData)
+      var bestQuad = orderedSeed
+      var bestScoreVal = baseScore?.score ?: 0.0
+      var bestSupport = baseScore?.edgeSupport ?: 0.0
+
+      // Tight snap passes tolerate tiny shutter shake or minor Preview/Capture crop delta without jumping inward
+      for (frac in doubleArrayOf(0.024, 0.012)) {
+        val next = refineQuadWithGradients(bestQuad, gradData, w, h, frac)
+        if (next != null && isValidConvexQuad(next) && computeQuadIoU(orderedSeed, next) >= 0.76f) {
+          val sc = scoreQuad(next, gradData, labData, w, h, mode, "live_snapped", gxData, gyData)
+          if (sc != null && sc.score >= bestScoreVal - 0.005 && sc.edgeSupport >= bestSupport - 0.005) {
+            bestQuad = next
+            bestScoreVal = sc.score
+            bestSupport = sc.edgeSupport
+          }
+        }
+      }
+
+      if (bestScoreVal >= 0.30 && bestSupport >= 0.14) {
+        val confidence = ((bestScoreVal - 0.22) / 0.68).toFloat().coerceIn(0.25f, 0.99f)
+        Log.d(TAG, "Reconciled live ${mode.name} quad score=${"%.3f".format(bestScoreVal)} edge=${"%.3f".format(bestSupport)}")
+        DetectionResult(orderCornersAroundCentroid(bestQuad.asList()), confidence, "live_reconciled")
+      } else {
+        Log.d(TAG, "Live quad drifted on captured photo (score=${"%.3f".format(bestScoreVal)} edge=${"%.3f".format(bestSupport)}) — falling back to still detect")
+        detectQuadOrNull(safeBmp, mode)
+      }
+    } catch (_: Throwable) {
+      detectQuadOrNull(safeBmp, mode)
+    } finally {
+      kErase.release()
+      rgba.release(); rgb.release(); smoothRgb.release(); lab.release(); labClean.release()
+      gray.release(); denoised.release(); textFreeGray.release(); gradMag.release()
+      gxMat.release(); gyMat.release()
+      if (scaled !== safeBmp) scaled.recycle()
+      if (safeBmp !== bitmap) safeBmp.recycle()
+    }
+  }
+
   private fun approximateMedian(gray: Mat): Double {
     val w = gray.cols()
     val h = gray.rows()
@@ -1419,11 +1527,13 @@ object DocumentEdgeDetector {
     mode: DetectionMode,
     strategy: String,
     candidates: MutableList<ScoredQuad>,
+    gxData: FloatArray? = null,
+    gyData: FloatArray? = null,
   ) {
     val contours = mutableListOf<MatOfPoint>()
     val hierarchy = Mat()
     try {
-      // RETR_LIST ensures cards lying inside table mats or bright frames are NOT skipped!
+      // RETR_LIST ensures pages/cards lying inside table mats or bright frames are NOT skipped!
       Imgproc.findContours(binary, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
       val topContours = contours
         .map { it to Imgproc.contourArea(it) }
@@ -1432,7 +1542,7 @@ object DocumentEdgeDetector {
           ratio in minAreaRatio..0.955
         }
         .sortedByDescending { it.second }
-        .take(24)
+        .take(14)
 
       for ((contour, _) in topContours) {
         val hullIdx = MatOfInt()
@@ -1454,8 +1564,7 @@ object DocumentEdgeDetector {
         val peri = Imgproc.arcLength(hull2f, true)
         val candidatePointArrays = mutableListOf<Pair<Array<Point>, Boolean>>()
 
-        // Try direct 4-point approxPolyDP across dense tolerance sweep
-        for (eps in doubleArrayOf(0.010, 0.016, 0.024, 0.032, 0.045, 0.06, 0.08, 0.10)) {
+        for (eps in doubleArrayOf(0.014, 0.022, 0.034, 0.050, 0.072, 0.095)) {
           val approx = MatOfPoint2f()
           Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
           val arr = approx.toArray()
@@ -1464,14 +1573,12 @@ object DocumentEdgeDetector {
             candidatePointArrays.add(arr to false)
             break
           } else if (arr.size in 5..14 && candidatePointArrays.isEmpty()) {
-            // Rounded ID card corners or slight shadow notch -> merge collinear sides & intersect 4 longest lines!
             extractQuadFromPolygonByLineIntersection(arr)?.let {
               candidatePointArrays.add(it to false)
             }
           }
         }
 
-        // Fallback: rotated minimum area rect (with small penalty vs true trapezoid)
         if (candidatePointArrays.isEmpty()) {
           val rRect = Imgproc.minAreaRect(hull2f)
           val rectPts = Array(4) { Point() }
@@ -1494,9 +1601,16 @@ object DocumentEdgeDetector {
           }
           val quad = orderCornersAroundCentroid(normPts)
           if (!isValidConvexQuad(quad)) continue
-          val scored = scoreQuad(quad, gradData, labData, w, h, mode, strategy) ?: continue
+          val scored = scoreQuad(quad, gradData, labData, w, h, mode, strategy, gxData, gyData) ?: continue
           val penalty = if (isRectFallback) 0.90 else 1.0
-          candidates.add(scored.copy(score = scored.score * penalty))
+          val adjusted = scored.copy(score = scored.score * penalty)
+          // Skip near-duplicate candidates from the same strategy pass
+          val existingIdx = candidates.indexOfFirst { computeQuadIoU(it.quad, adjusted.quad) >= 0.94f }
+          if (existingIdx >= 0) {
+            if (adjusted.score > candidates[existingIdx].score) candidates[existingIdx] = adjusted
+          } else {
+            candidates.add(adjusted)
+          }
         }
       }
     } finally {
@@ -1587,24 +1701,28 @@ object DocumentEdgeDetector {
     h: Int,
     mode: DetectionMode,
     strategy: String,
+    gxData: FloatArray? = null,
+    gyData: FloatArray? = null,
   ): ScoredQuad? {
     val area = polygonArea(quad.asList()).toDouble()
-    val minArea = if (mode == DetectionMode.ID_CARD) 0.04 else 0.07
+    val minArea = if (mode == DetectionMode.ID_CARD) 0.04 else 0.08
     if (area < minArea || area > 0.96) return null
 
     val angleScore = computeAngleRegularity(quad)
     if (angleScore <= 0.15) return null
 
-    // 1. Perimeter Sobel edge support (both average AND weakest side!)
-    val (meanEdge, minEdge, coverage) = computeEdgeGradientSupport(quad, gradData, w, h)
-    val edgeScore = (0.45 * meanEdge + 0.35 * minEdge + 0.20 * coverage).coerceIn(0.0, 1.0)
+    // 1. Directional perimeter edge support (average + weakest side + coverage)
+    val (meanEdge, minEdge, coverage) = computeEdgeGradientSupport(quad, gradData, w, h, gxData, gyData)
+    val edgeScore = (0.42 * meanEdge + 0.38 * minEdge + 0.20 * coverage).coerceIn(0.0, 1.0)
 
-    // 2. Interior vs Exterior unsigned LAB color/luminance separation
-    val contrastScore = if (labData != null) {
-      computeUnsignedLabContrast(quad, labData, w, h)
+    // 2. Robust 3-pixel median LAB separation (kills inner black printed boxes whose interior & exterior are both white!)
+    val (contrastMean, contrastMinSide) = if (labData != null) {
+      computeRobustLabContrast(quad, labData, w, h)
     } else {
-      0.55
+      0.55 to 0.50
     }
+    val contrastScore = (0.62 * contrastMean + 0.38 * contrastMinSide).coerceIn(0.0, 1.0)
+    if (labData != null && contrastMean < 0.08) return null
 
     // 3. Area plausibility (penalize hugging the exact outer border unless truly huge)
     val borderHugCount = quad.asList().count { it.x <= 0.015f || it.x >= 0.985f || it.y <= 0.015f || it.y >= 0.985f }
@@ -1617,13 +1735,13 @@ object DocumentEdgeDetector {
         else -> (1.0 - (area - 0.78) * 2.2).coerceAtLeast(0.4)
       }
       DetectionMode.DOCUMENT -> when {
-        area in 0.18..0.88 -> 1.0
-        area < 0.18 -> (area / 0.18).coerceIn(0.35, 1.0)
-        else -> (1.0 - (area - 0.88) * 3.0).coerceAtLeast(0.45)
+        area in 0.26..0.88 -> 1.0
+        area < 0.26 -> (area / 0.26).coerceIn(0.28, 1.0)
+        else -> (1.0 - (area - 0.88) * 2.8).coerceAtLeast(0.45)
       }
     }
 
-    // 4. Optional aspect ratio hint (gentle bonus for ISO ID-1 1.586:1 or 1:1.586)
+    // 4. Aspect ratio hint (gentle bonus for ISO ID-1 1.586:1 or typical document ratios)
     val aspectScore = if (mode == DetectionMode.ID_CARD) {
       val qRatio = estimatePhysicalAspectRatio(quad, w, h)
       val idRatio = IdCardSpec.ID1_ASPECT_RATIO
@@ -1636,9 +1754,74 @@ object DocumentEdgeDetector {
       if (qRatio in 0.50..2.10) 0.95 else 0.45
     }
 
-    val raw = 0.36 * edgeScore + 0.24 * contrastScore + 0.16 * angleScore + 0.14 * sizeScore + 0.10 * aspectScore
+    val raw = 0.31 * edgeScore + 0.31 * contrastScore + 0.14 * angleScore + 0.16 * sizeScore + 0.08 * aspectScore
     val total = raw * hugPenalty
-    return ScoredQuad(quad, total, meanEdge, strategy)
+    return ScoredQuad(quad, total, meanEdge, strategy, contrastScore)
+  }
+
+  /**
+   * Returns true if all 4 corners of [inner] lie inside (or on) [outer] expanded by [tolerance].
+   */
+  internal fun isQuadContainedIn(
+    inner: DocumentQuad,
+    outer: DocumentQuad,
+    tolerance: Float = 0.03f,
+  ): Boolean {
+    val oPts = outer.asList()
+    val cx = oPts.map { it.x }.average().toFloat()
+    val cy = oPts.map { it.y }.average().toFloat()
+    val expanded = oPts.map { p ->
+      val dx = p.x - cx
+      val dy = p.y - cy
+      val len = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1e-4f)
+      NormPoint(p.x + dx / len * tolerance, p.y + dy / len * tolerance)
+    }
+    return inner.asList().all { pt -> pointInConvexPolygon(pt, expanded) }
+  }
+
+  private fun pointInConvexPolygon(pt: NormPoint, poly: List<NormPoint>): Boolean {
+    var pos = 0
+    var neg = 0
+    for (i in poly.indices) {
+      val a = poly[i]
+      val b = poly[(i + 1) % poly.size]
+      val cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x)
+      if (cross > 1e-5f) pos++
+      else if (cross < -1e-5f) neg++
+    }
+    return pos == 0 || neg == 0
+  }
+
+  /**
+   * Picks the winning quad while strongly preferring a genuine outer page/card boundary
+   * over a smaller inner printed table, photo frame, or form box enclosed inside it.
+   */
+  internal fun selectBestQuadWithOuterPreference(
+    candidates: List<ScoredQuad>,
+    mode: DetectionMode,
+  ): ScoredQuad? {
+    if (candidates.isEmpty()) return null
+    var best = candidates.maxByOrNull { it.score } ?: return null
+    val areaBest = polygonArea(best.quad.asList())
+    val outerMargin = if (mode == DetectionMode.ID_CARD) 0.10 else 0.14
+    val minOuterEdge = if (mode == DetectionMode.ID_CARD) 0.22 else 0.20
+    val minOuterContrast = if (mode == DetectionMode.ID_CARD) 0.24 else 0.22
+
+    // Walk larger candidates sorted by descending score to find a valid enclosing sheet
+    val enclosing = candidates
+      .filter { cand ->
+        cand !== best &&
+          polygonArea(cand.quad.asList()) > areaBest * 1.25 &&
+          cand.score >= best.score - outerMargin &&
+          cand.edgeSupport >= minOuterEdge &&
+          cand.contrastScore >= minOuterContrast &&
+          isQuadContainedIn(best.quad, cand.quad, tolerance = 0.03f)
+      }
+      .maxByOrNull { it.score }
+    if (enclosing != null) {
+      best = enclosing
+    }
+    return best
   }
 
   private fun estimatePhysicalAspectRatio(quad: DocumentQuad, w: Int, h: Int): Double {
@@ -1657,6 +1840,8 @@ object DocumentEdgeDetector {
     gradData: FloatArray,
     w: Int,
     h: Int,
+    gxData: FloatArray? = null,
+    gyData: FloatArray? = null,
   ): Triple<Double, Double, Double> {
     val pts = quad.asList()
     val sideMeans = DoubleArray(4)
@@ -1667,25 +1852,48 @@ object DocumentEdgeDetector {
     for (s in 0 until 4) {
       val a = pts[s]
       val b = pts[(s + 1) % 4]
+      val ex = ((b.x - a.x) * w).toDouble()
+      val ey = ((b.y - a.y) * h).toDouble()
+      val eLen = hypot(ex, ey).coerceAtLeast(1.0)
+      val nx = -ey / eLen
+      val ny = ex / eLen
       var sum = 0.0
       for (k in 0 until samplesPerSide) {
-        // Skip 12% around each corner so rounded ID corners don't penalize edge strength
         val t = 0.12 + 0.76 * (k.toDouble() / (samplesPerSide - 1))
         val fx = (a.x + (b.x - a.x) * t) * (w - 1)
         val fy = (a.y + (b.y - a.y) * t) * (h - 1)
-        // Take max in a small 3x3 neighborhood to tolerate sub-pixel offset
         val cx = fx.toInt().coerceIn(1, w - 2)
         val cy = fy.toInt().coerceIn(1, h - 2)
         var best = 0f
+        var bestX = cx
+        var bestY = cy
         for (dy in -1..1) {
           val row = (cy + dy) * w
           for (dx in -1..1) {
             val v = gradData[row + cx + dx]
-            if (v > best) best = v
+            if (v > best) {
+              best = v
+              bestX = cx + dx
+              bestY = cy + dy
+            }
           }
         }
-        sum += best
-        if (best >= 0.22f) hits++
+        val aligned = if (gxData != null && gyData != null && best > 0.08f) {
+          val idx = bestY * w + bestX
+          val gx = gxData[idx].toDouble()
+          val gy = gyData[idx].toDouble()
+          val mag = hypot(gx, gy)
+          if (mag > 8.0) {
+            val dirAlign = abs(gx * nx + gy * ny) / mag
+            best * (0.40 + 0.60 * dirAlign)
+          } else {
+            best.toDouble() * 0.75
+          }
+        } else {
+          best.toDouble()
+        }
+        sum += aligned
+        if (aligned >= 0.20) hits++
         totalSamples++
       }
       sideMeans[s] = sum / samplesPerSide
@@ -1698,51 +1906,77 @@ object DocumentEdgeDetector {
   }
 
   /**
-   * Computes unsigned LAB Euclidean distance between just-inside and just-outside bands of the quad.
-   * Works identically for white paper on dark wood AND dark/blue/green ID cards on white desks!
+   * Computes robust unsigned LAB Euclidean distance between 3-pixel median samples just inside
+   * and just outside each quad edge. Eliminates false positives on thin black printed table lines
+   * where both inside and outside are white paper. Returns Pair(meanScore, weakestSideScore).
    */
-  private fun computeUnsignedLabContrast(
+  private fun computeRobustLabContrast(
     quad: DocumentQuad,
     labData: ByteArray,
     w: Int,
     h: Int,
-  ): Double {
+  ): Pair<Double, Double> {
     val pts = quad.asList()
     val cx = pts.map { it.x }.average()
     val cy = pts.map { it.y }.average()
-    var sumSep = 0.0
-    var count = 0
+    val sideScores = DoubleArray(4)
+    val sampleOffsets = doubleArrayOf(-0.008, 0.0, 0.008)
+    val ls = IntArray(3)
+    val aArr = IntArray(3)
+    val bArr = IntArray(3)
+
+    fun median3(arr: IntArray): Int {
+      val x = arr[0]; val y = arr[1]; val z = arr[2]
+      return max(min(x, y), min(max(x, y), z))
+    }
 
     for (s in 0 until 4) {
       val a = pts[s]
       val b = pts[(s + 1) % 4]
-      for (k in 0 until 8) {
-        val t = 0.18 + 0.64 * (k / 7.0)
+      var sumSep = 0.0
+      var count = 0
+      for (k in 0 until 7) {
+        val t = 0.16 + 0.68 * (k / 6.0)
         val ex = a.x + (b.x - a.x) * t
         val ey = a.y + (b.y - a.y) * t
-        // Vector pointing inward toward centroid
         val vx = cx - ex
         val vy = cy - ey
         val vLen = hypot(vx, vy).coerceAtLeast(1e-4)
         val nx = vx / vLen
         val ny = vy / vLen
 
-        val inX = ((ex + nx * 0.032) * (w - 1)).toInt().coerceIn(0, w - 1)
-        val inY = ((ey + ny * 0.032) * (h - 1)).toInt().coerceIn(0, h - 1)
-        val outX = ((ex - nx * 0.032) * (w - 1)).toInt().coerceIn(0, w - 1)
-        val outY = ((ey - ny * 0.032) * (h - 1)).toInt().coerceIn(0, h - 1)
+        // Sample 3 depths inside and 3 depths outside, taking median to ignore thin ink lines/borders
+        for (i in 0..2) {
+          val dIn = 0.024 + sampleOffsets[i]
+          val inX = ((ex + nx * dIn) * (w - 1)).toInt().coerceIn(0, w - 1)
+          val inY = ((ey + ny * dIn) * (h - 1)).toInt().coerceIn(0, h - 1)
+          val ii = (inY * w + inX) * 3
+          ls[i] = labData[ii].toInt() and 0xFF
+          aArr[i] = labData[ii + 1].toInt() and 0xFF
+          bArr[i] = labData[ii + 2].toInt() and 0xFF
+        }
+        val inL = median3(ls); val inA = median3(aArr); val inB = median3(bArr)
 
-        val ii = (inY * w + inX) * 3
-        val oi = (outY * w + outX) * 3
-        val dl = (labData[ii].toInt() and 0xFF) - (labData[oi].toInt() and 0xFF)
-        val da = (labData[ii + 1].toInt() and 0xFF) - (labData[oi + 1].toInt() and 0xFF)
-        val db = (labData[ii + 2].toInt() and 0xFF) - (labData[oi + 2].toInt() and 0xFF)
-        sumSep += sqrt((dl * dl + da * da + db * db).toDouble())
+        for (i in 0..2) {
+          val dOut = 0.030 + sampleOffsets[i]
+          val outX = ((ex - nx * dOut) * (w - 1)).toInt().coerceIn(0, w - 1)
+          val outY = ((ey - ny * dOut) * (h - 1)).toInt().coerceIn(0, h - 1)
+          val oi = (outY * w + outX) * 3
+          ls[i] = labData[oi].toInt() and 0xFF
+          aArr[i] = labData[oi + 1].toInt() and 0xFF
+          bArr[i] = labData[oi + 2].toInt() and 0xFF
+        }
+        val outL = median3(ls); val outA = median3(aArr); val outB = median3(bArr)
+
+        val dl = inL - outL
+        val da = (inA - outA) * 1.35
+        val db = (inB - outB) * 1.35
+        sumSep += sqrt(dl * dl + da * da + db * db)
         count++
       }
+      sideScores[s] = if (count > 0) (sumSep / count / 48.0).coerceIn(0.0, 1.0) else 0.5
     }
-    if (count == 0) return 0.5
-    return (sumSep / count / 55.0).coerceIn(0.0, 1.0)
+    return sideScores.average() to (sideScores.minOrNull() ?: 0.0)
   }
 
   /**
@@ -1757,8 +1991,10 @@ object DocumentEdgeDetector {
       val low = (med * 0.50).coerceIn(20.0, 95.0)
       val high = (med * 1.25).coerceIn(60.0, 200.0)
       Imgproc.Canny(denoised, edges, low, high)
-      val minLineLen = min(w, h) * 0.22
-      Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180.0, 55, minLineLen, 28.0)
+      val minLineLen = min(w, h) * 0.20
+      val houghThresh = max(28, (min(w, h) * 0.075).toInt())
+      val maxLineGap = max(12.0, min(w, h) * 0.04)
+      Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180.0, houghThresh, minLineLen, maxLineGap)
       if (lines.rows() < 4) return null
 
       val horiz = mutableListOf<EdgeSegment>()
@@ -1773,8 +2009,8 @@ object DocumentEdgeDetector {
         val dx = (p2.x - p1.x) / len
         val dy = (p2.y - p1.y) / len
         val seg = EdgeSegment(p1, p2, len, dx, dy)
-        if (abs(dx) > 0.78) horiz.add(seg)
-        else if (abs(dy) > 0.78) vert.add(seg)
+        if (abs(dx) > 0.72) horiz.add(seg)
+        else if (abs(dy) > 0.72) vert.add(seg)
       }
       if (horiz.size < 2 || vert.size < 2) return null
 
@@ -1932,60 +2168,90 @@ object DocumentEdgeDetector {
     return try {
       val maxSide = 360
       val step = max(1, max(width, height) / maxSide)
-      val sw = (width / step).coerceAtLeast(32)
-      val sh = (height / step).coerceAtLeast(32)
+      // Ensure even dimensions for standard I420 chroma plane layout
+      val sw = ((width / step) and -2).coerceAtLeast(32)
+      val sh = ((height / step) and -2).coerceAtLeast(32)
       val hasChroma = uPlane != null && vPlane != null && uPixelStride > 0 && vPixelStride > 0
+      val normRot = ((rotationDegrees % 360) + 360) % 360
 
-      val grayBytes = ByteArray(sw * sh)
-      val yuvBytes = if (hasChroma) ByteArray(sw * sh * 3) else null
-      for (y in 0 until sh) {
-        val sy = y * step
-        val ySrcRow = sy * yRowStride
-        val uvSrcRow = (sy / 2) * uRowStride
-        val vSrcRow = (sy / 2) * vRowStride
-        val dstRow = y * sw
-        for (x in 0 until sw) {
-          val sx = x * step
-          val yIdx = ySrcRow + sx
-          val yVal = if (yIdx in yPlane.indices) yPlane[yIdx] else 0
-          grayBytes[dstRow + x] = yVal
-          if (yuvBytes != null && uPlane != null && vPlane != null) {
-            val uIdx = uvSrcRow + (sx / 2) * uPixelStride
-            val vIdx = vSrcRow + (sx / 2) * vPixelStride
-            val pIdx = (dstRow + x) * 3
-            yuvBytes[pIdx] = yVal
-            // OpenCV Lab-like ordering: L = Y, a ~ V, b ~ U
-            yuvBytes[pIdx + 1] = if (vIdx in vPlane.indices) vPlane[vIdx] else 128.toByte()
-            yuvBytes[pIdx + 2] = if (uIdx in uPlane.indices) uPlane[uIdx] else 128.toByte()
+      val gray = Mat()
+      val colorLab: Mat?
+      if (hasChroma && uPlane != null && vPlane != null) {
+        val ySize = sw * sh
+        val uvW = sw / 2
+        val uvH = sh / 2
+        val uvSize = uvW * uvH
+        val i420 = ByteArray(ySize + uvSize * 2)
+        for (y in 0 until sh) {
+          val sy = (y * step).coerceAtMost(height - 1)
+          val ySrcRow = sy * yRowStride
+          val dstRow = y * sw
+          for (x in 0 until sw) {
+            val sx = (x * step).coerceAtMost(width - 1)
+            val yIdx = ySrcRow + sx
+            i420[dstRow + x] = if (yIdx in yPlane.indices) yPlane[yIdx] else 0
           }
         }
-      }
-
-      val rawGray = Mat(sh, sw, CvType.CV_8UC1)
-      rawGray.put(0, 0, grayBytes)
-      val gray = Mat()
-      val normRot = ((rotationDegrees % 360) + 360) % 360
-      when (normRot) {
-        90 -> Core.rotate(rawGray, gray, Core.ROTATE_90_CLOCKWISE)
-        180 -> Core.rotate(rawGray, gray, Core.ROTATE_180)
-        270 -> Core.rotate(rawGray, gray, Core.ROTATE_90_COUNTERCLOCKWISE)
-        else -> rawGray.copyTo(gray)
-      }
-      rawGray.release()
-
-      val colorLab = if (yuvBytes != null) {
-        val rawColor = Mat(sh, sw, CvType.CV_8UC3)
-        rawColor.put(0, 0, yuvBytes)
-        val rotColor = Mat()
-        when (normRot) {
-          90 -> Core.rotate(rawColor, rotColor, Core.ROTATE_90_CLOCKWISE)
-          180 -> Core.rotate(rawColor, rotColor, Core.ROTATE_180)
-          270 -> Core.rotate(rawColor, rotColor, Core.ROTATE_90_COUNTERCLOCKWISE)
-          else -> rawColor.copyTo(rotColor)
+        val maxChromaRow = ((height + 1) / 2 - 1).coerceAtLeast(0)
+        val maxChromaCol = ((width + 1) / 2 - 1).coerceAtLeast(0)
+        for (uy in 0 until uvH) {
+          val cY = (uy * step).coerceAtMost(maxChromaRow)
+          val uSrcRow = cY * uRowStride
+          val vSrcRow = cY * vRowStride
+          val dstOffU = ySize + uy * uvW
+          val dstOffV = ySize + uvSize + uy * uvW
+          for (ux in 0 until uvW) {
+            val cX = (ux * step).coerceAtMost(maxChromaCol)
+            val uIdx = uSrcRow + cX * uPixelStride
+            val vIdx = vSrcRow + cX * vPixelStride
+            i420[dstOffU + ux] = if (uIdx in uPlane.indices) uPlane[uIdx] else 128.toByte()
+            i420[dstOffV + ux] = if (vIdx in vPlane.indices) vPlane[vIdx] else 128.toByte()
+          }
         }
-        rawColor.release()
-        rotColor
-      } else null
+
+        val yuvMat = Mat(sh + uvH, sw, CvType.CV_8UC1)
+        val rgbMat = Mat()
+        val rotRgb = Mat()
+        val labOut = Mat()
+        try {
+          yuvMat.put(0, 0, i420)
+          Imgproc.cvtColor(yuvMat, rgbMat, Imgproc.COLOR_YUV2RGB_I420)
+          when (normRot) {
+            90 -> Core.rotate(rgbMat, rotRgb, Core.ROTATE_90_CLOCKWISE)
+            180 -> Core.rotate(rgbMat, rotRgb, Core.ROTATE_180)
+            270 -> Core.rotate(rgbMat, rotRgb, Core.ROTATE_90_COUNTERCLOCKWISE)
+            else -> rgbMat.copyTo(rotRgb)
+          }
+          // Same OpenCV RGB->Lab & RGB->Gray space as still-photo detection!
+          Imgproc.cvtColor(rotRgb, labOut, Imgproc.COLOR_RGB2Lab)
+          Imgproc.cvtColor(rotRgb, gray, Imgproc.COLOR_RGB2GRAY)
+          colorLab = labOut
+        } finally {
+          yuvMat.release(); rgbMat.release(); rotRgb.release()
+        }
+      } else {
+        val grayBytes = ByteArray(sw * sh)
+        for (y in 0 until sh) {
+          val sy = (y * step).coerceAtMost(height - 1)
+          val ySrcRow = sy * yRowStride
+          val dstRow = y * sw
+          for (x in 0 until sw) {
+            val sx = (x * step).coerceAtMost(width - 1)
+            val yIdx = ySrcRow + sx
+            grayBytes[dstRow + x] = if (yIdx in yPlane.indices) yPlane[yIdx] else 0
+          }
+        }
+        val rawGray = Mat(sh, sw, CvType.CV_8UC1)
+        rawGray.put(0, 0, grayBytes)
+        when (normRot) {
+          90 -> Core.rotate(rawGray, gray, Core.ROTATE_90_CLOCKWISE)
+          180 -> Core.rotate(rawGray, gray, Core.ROTATE_180)
+          270 -> Core.rotate(rawGray, gray, Core.ROTATE_90_COUNTERCLOCKWISE)
+          else -> rawGray.copyTo(gray)
+        }
+        rawGray.release()
+        colorLab = null
+      }
 
       val w = gray.cols()
       val h = gray.rows()

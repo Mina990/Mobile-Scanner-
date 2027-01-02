@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -80,6 +82,8 @@ import com.example.core.model.AnnotationTool
 import com.example.core.model.BuiltInStamp
 import com.example.core.model.NormPoint
 import com.example.core.model.VectorAnnotation
+import com.example.core.util.FitImageRect
+import com.example.core.util.GeometryUtils
 import com.example.core.util.JsonCodec
 import com.example.ui.components.NoticeBanner
 import kotlinx.coroutines.Dispatchers
@@ -264,6 +268,20 @@ fun AnnotateScreen(
       contentAlignment = Alignment.Center,
     ) {
       val bmp = bitmap
+      val imgRect = remember(bmp, canvasSize) {
+        if (bmp != null && canvasSize.width > 0 && canvasSize.height > 0) {
+          GeometryUtils.computeFitImageRect(
+            containerWidth = canvasSize.width.toFloat(),
+            containerHeight = canvasSize.height.toFloat(),
+            imageWidth = bmp.width.toFloat(),
+            imageHeight = bmp.height.toFloat(),
+          )
+        } else {
+          FitImageRect(0f, 0f, canvasSize.width.toFloat(), canvasSize.height.toFloat())
+        }
+      }
+      val currentImgRect by rememberUpdatedState(imgRect)
+
       if (bmp != null) {
         Image(
           bitmap = bmp.asImageBitmap(),
@@ -276,17 +294,15 @@ fun AnnotateScreen(
       Canvas(
         modifier = Modifier
           .fillMaxSize()
-          .pointerInput(selectedTool, selectedColor, canvasSize) {
+          .pointerInput(selectedTool, selectedColor, bmp != null) {
             if (selectedTool == AnnotationTool.NOTE || selectedTool == AnnotationTool.SIGNATURE || selectedTool == AnnotationTool.STAMP) {
               return@pointerInput
             }
             detectDragGestures(
               onDragStart = { offset ->
-                if (canvasSize.width == 0 || canvasSize.height == 0) return@detectDragGestures
-                val p = NormPoint(
-                  (offset.x / canvasSize.width).coerceIn(0f, 1f),
-                  (offset.y / canvasSize.height).coerceIn(0f, 1f),
-                )
+                val rect = currentImgRect
+                if (!rect.isValid() || !rect.contains(offset.x, offset.y)) return@detectDragGestures
+                val p = rect.toNormPoint(offset.x, offset.y)
                 redoStack.clear()
                 dragStart = p
                 dragCurrent = p
@@ -294,12 +310,11 @@ fun AnnotateScreen(
                 activePoints.add(p)
               },
               onDrag = { change, _ ->
+                if (dragStart == null) return@detectDragGestures
                 change.consume()
-                if (canvasSize.width == 0 || canvasSize.height == 0) return@detectDragGestures
-                val p = NormPoint(
-                  (change.position.x / canvasSize.width).coerceIn(0f, 1f),
-                  (change.position.y / canvasSize.height).coerceIn(0f, 1f),
-                )
+                val rect = currentImgRect
+                if (!rect.isValid()) return@detectDragGestures
+                val p = rect.toNormPoint(change.position.x, change.position.y)
                 dragCurrent = p
                 if (selectedTool == AnnotationTool.PEN || selectedTool == AnnotationTool.HIGHLIGHT) {
                   activePoints.add(p)
@@ -354,148 +369,181 @@ fun AnnotateScreen(
             )
           },
       ) {
-        val w = size.width
-        val h = size.height
+        val rect = if (bmp != null) {
+          GeometryUtils.computeFitImageRect(size.width, size.height, bmp.width.toFloat(), bmp.height.toFloat())
+        } else {
+          FitImageRect(0f, 0f, size.width, size.height)
+        }
+        val left = rect.left
+        val top = rect.top
+        val w = rect.width
+        val h = rect.height
+        val refSize = maxOf(w, h)
 
-        fun renderAnnotation(ann: VectorAnnotation) {
-          val baseColor = Color(ann.colorHex).copy(alpha = ann.alpha)
-          val strokePx = (ann.strokeWidthNorm * w).coerceAtLeast(3f)
-          when (ann.tool) {
-            AnnotationTool.PEN, AnnotationTool.HIGHLIGHT, AnnotationTool.SIGNATURE -> {
-              if (ann.points.size >= 2) {
-                val path = Path().apply {
-                  moveTo(ann.points[0].x * w, ann.points[0].y * h)
-                  for (i in 1 until ann.points.size) {
-                    lineTo(ann.points[i].x * w, ann.points[i].y * h)
+        fun sx(nx: Float) = left + nx * w
+        fun sy(ny: Float) = top + ny * h
+
+        clipRect(left = left, top = top, right = rect.right, bottom = rect.bottom) {
+          fun renderAnnotation(ann: VectorAnnotation) {
+            val baseColor = Color(ann.colorHex).copy(alpha = ann.alpha)
+            val strokePx = (ann.strokeWidthNorm * refSize).coerceAtLeast(2f)
+            when (ann.tool) {
+              AnnotationTool.PEN, AnnotationTool.HIGHLIGHT, AnnotationTool.SIGNATURE -> {
+                if (ann.points.size >= 2) {
+                  val path = Path().apply {
+                    moveTo(sx(ann.points[0].x), sy(ann.points[0].y))
+                    for (i in 1 until ann.points.size) {
+                      lineTo(sx(ann.points[i].x), sy(ann.points[i].y))
+                    }
                   }
+                  drawPath(
+                    path = path,
+                    color = baseColor,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                  )
+                } else if (!ann.text.isNullOrBlank()) {
+                  val paint = android.graphics.Paint().apply {
+                    isAntiAlias = true
+                    color = ann.colorHex.toInt()
+                    textSize = refSize * 0.055f
+                    typeface = android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.ITALIC)
+                  }
+                  drawContext.canvas.nativeCanvas.drawText(
+                    ann.text,
+                    sx(ann.rectLeft.coerceIn(0.05f, 0.7f)),
+                    sy(ann.rectTop.coerceIn(0.1f, 0.9f)),
+                    paint,
+                  )
+                }
+              }
+              AnnotationTool.LINE, AnnotationTool.UNDERLINE, AnnotationTool.STRIKETHROUGH -> {
+                if (ann.points.size >= 2) {
+                  drawLine(
+                    color = baseColor,
+                    start = Offset(sx(ann.points.first().x), sy(ann.points.first().y)),
+                    end = Offset(sx(ann.points.last().x), sy(ann.points.last().y)),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                  )
+                }
+              }
+              AnnotationTool.RECTANGLE -> {
+                drawRect(
+                  color = baseColor,
+                  topLeft = Offset(sx(ann.rectLeft), sy(ann.rectTop)),
+                  size = Size((ann.rectRight - ann.rectLeft) * w, (ann.rectBottom - ann.rectTop) * h),
+                  style = Stroke(width = strokePx),
+                )
+              }
+              AnnotationTool.CIRCLE -> {
+                drawOval(
+                  color = baseColor,
+                  topLeft = Offset(sx(ann.rectLeft), sy(ann.rectTop)),
+                  size = Size((ann.rectRight - ann.rectLeft) * w, (ann.rectBottom - ann.rectTop) * h),
+                  style = Stroke(width = strokePx),
+                )
+              }
+              AnnotationTool.NOTE -> {
+                val text = ann.text.orEmpty()
+                if (text.isNotBlank()) {
+                  val x = sx(ann.rectLeft)
+                  val y = sy(ann.rectTop)
+                  val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = ann.colorHex.toInt()
+                    textSize = (refSize * 0.026f).coerceAtLeast(16f)
+                    typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
+                  }
+                  val pad = textPaint.textSize * 0.4f
+                  val tw = textPaint.measureText(text)
+                  val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.argb(220, 255, 249, 210)
+                    style = android.graphics.Paint.Style.FILL
+                  }
+                  drawContext.canvas.nativeCanvas.drawRoundRect(
+                    android.graphics.RectF(x - pad, y - textPaint.textSize - pad, x + tw + pad, y + pad * 0.8f),
+                    10f, 10f, bgPaint,
+                  )
+                  drawContext.canvas.nativeCanvas.drawText(text, x, y, textPaint)
+                }
+              }
+              AnnotationTool.STAMP -> {
+                val label = ann.stampLabel.orEmpty()
+                if (label.isNotBlank()) {
+                  val x = sx(ann.rectLeft)
+                  val y = sy(ann.rectTop)
+                  val fontSize = (refSize * 0.036f).coerceAtLeast(18f)
+                  val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = ann.colorHex.toInt()
+                    alpha = 215
+                    textSize = fontSize
+                    typeface = android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+                  }
+                  val tw = textPaint.measureText(label)
+                  val padX = fontSize * 0.6f
+                  val padY = fontSize * 0.45f
+                  val box = android.graphics.RectF(x, y, x + tw + padX * 2, y + fontSize + padY * 2)
+                  val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = ann.colorHex.toInt()
+                    alpha = 215
+                    style = android.graphics.Paint.Style.STROKE
+                    strokeWidth = (fontSize * 0.14f).coerceAtLeast(3f)
+                  }
+                  val nc = drawContext.canvas.nativeCanvas
+                  nc.save()
+                  nc.rotate(-10f, box.centerX(), box.centerY())
+                  nc.drawRoundRect(box, 12f, 12f, borderPaint)
+                  nc.drawText(label, box.left + padX, box.bottom - padY * 1.15f, textPaint)
+                  nc.restore()
+                }
+              }
+            }
+          }
+
+          annotations.forEach { renderAnnotation(it) }
+
+          // Live drag preview
+          val s = dragStart
+          val c = dragCurrent
+          if (s != null && c != null) {
+            when (selectedTool) {
+              AnnotationTool.PEN, AnnotationTool.HIGHLIGHT -> if (activePoints.size >= 2) {
+                val path = Path().apply {
+                  moveTo(sx(activePoints[0].x), sy(activePoints[0].y))
+                  for (i in 1 until activePoints.size) lineTo(sx(activePoints[i].x), sy(activePoints[i].y))
                 }
                 drawPath(
                   path = path,
-                  color = baseColor,
-                  style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-              } else if (!ann.text.isNullOrBlank()) {
-                val paint = android.graphics.Paint().apply {
-                  isAntiAlias = true
-                  color = ann.colorHex.toInt()
-                  textSize = w * 0.08f
-                  typeface = android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.ITALIC)
-                }
-                drawContext.canvas.nativeCanvas.drawText(
-                  ann.text,
-                  ann.rectLeft.coerceIn(0.05f, 0.7f) * w,
-                  ann.rectTop.coerceIn(0.1f, 0.9f) * h,
-                  paint,
+                  color = Color(selectedColor).copy(alpha = if (selectedTool == AnnotationTool.HIGHLIGHT) 0.35f else 1f),
+                  style = Stroke(
+                    width = ((if (selectedTool == AnnotationTool.HIGHLIGHT) 0.028f else 0.006f) * refSize).coerceAtLeast(2f),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                  ),
                 )
               }
-            }
-            AnnotationTool.LINE, AnnotationTool.UNDERLINE, AnnotationTool.STRIKETHROUGH -> {
-              if (ann.points.size >= 2) {
+              AnnotationTool.LINE, AnnotationTool.UNDERLINE, AnnotationTool.STRIKETHROUGH -> {
                 drawLine(
-                  color = baseColor,
-                  start = Offset(ann.points.first().x * w, ann.points.first().y * h),
-                  end = Offset(ann.points.last().x * w, ann.points.last().y * h),
-                  strokeWidth = strokePx,
+                  color = Color(selectedColor),
+                  start = Offset(sx(s.x), sy(s.y)),
+                  end = Offset(sx(c.x), sy(c.y)),
+                  strokeWidth = (0.006f * refSize).coerceAtLeast(2f),
                   cap = StrokeCap.Round,
                 )
               }
-            }
-            AnnotationTool.RECTANGLE -> {
-              drawRect(
-                color = baseColor,
-                topLeft = Offset(ann.rectLeft * w, ann.rectTop * h),
-                size = Size((ann.rectRight - ann.rectLeft) * w, (ann.rectBottom - ann.rectTop) * h),
-                style = Stroke(width = strokePx),
-              )
-            }
-            AnnotationTool.CIRCLE -> {
-              drawOval(
-                color = baseColor,
-                topLeft = Offset(ann.rectLeft * w, ann.rectTop * h),
-                size = Size((ann.rectRight - ann.rectLeft) * w, (ann.rectBottom - ann.rectTop) * h),
-                style = Stroke(width = strokePx),
-              )
-            }
-            AnnotationTool.NOTE -> {
-              val paint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                color = ann.colorHex.toInt()
-                textSize = (w * 0.036f).coerceAtLeast(18f)
-              }
-              drawContext.canvas.nativeCanvas.drawText(
-                ann.text.orEmpty(),
-                ann.rectLeft * w,
-                ann.rectTop * h,
-                paint,
-              )
-            }
-            AnnotationTool.STAMP -> {
-              val label = ann.stampLabel ?: "APPROVED"
-              val cx = ((ann.rectLeft + ann.rectRight) / 2f).let { if (it <= 0f) 0.5f else it } * w
-              val cy = ((ann.rectTop + ann.rectBottom) / 2f).let { if (it <= 0f) 0.5f else it } * h
-              val sw = w * 0.34f
-              val sh = w * 0.11f
-              drawRect(
-                color = Color(ann.colorHex),
-                topLeft = Offset(cx - sw / 2f, cy - sh / 2f),
-                size = Size(sw, sh),
-                style = Stroke(width = 5f),
-              )
-              val paint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                color = ann.colorHex.toInt()
-                textSize = (w * 0.044f).coerceAtLeast(20f)
-                textAlign = android.graphics.Paint.Align.CENTER
-                isFakeBoldText = true
-              }
-              drawContext.canvas.nativeCanvas.drawText(label, cx, cy + paint.textSize * 0.34f, paint)
-            }
-          }
-        }
-
-        annotations.forEach { renderAnnotation(it) }
-
-        // Live drag preview
-        val s = dragStart
-        val c = dragCurrent
-        if (s != null && c != null) {
-          when (selectedTool) {
-            AnnotationTool.PEN, AnnotationTool.HIGHLIGHT -> if (activePoints.size >= 2) {
-              val path = Path().apply {
-                moveTo(activePoints[0].x * w, activePoints[0].y * h)
-                for (i in 1 until activePoints.size) lineTo(activePoints[i].x * w, activePoints[i].y * h)
-              }
-              drawPath(
-                path = path,
-                color = Color(selectedColor).copy(alpha = if (selectedTool == AnnotationTool.HIGHLIGHT) 0.35f else 1f),
-                style = Stroke(
-                  width = ((if (selectedTool == AnnotationTool.HIGHLIGHT) 0.028f else 0.006f) * w).coerceAtLeast(3f),
-                  cap = StrokeCap.Round,
-                  join = StrokeJoin.Round,
-                ),
-              )
-            }
-            AnnotationTool.LINE, AnnotationTool.UNDERLINE, AnnotationTool.STRIKETHROUGH -> {
-              drawLine(
+              AnnotationTool.RECTANGLE -> drawRect(
                 color = Color(selectedColor),
-                start = Offset(s.x * w, s.y * h),
-                end = Offset(c.x * w, c.y * h),
-                strokeWidth = 5f,
+                topLeft = Offset(sx(minOf(s.x, c.x)), sy(minOf(s.y, c.y))),
+                size = Size(kotlin.math.abs(c.x - s.x) * w, kotlin.math.abs(c.y - s.y) * h),
+                style = Stroke(width = (0.006f * refSize).coerceAtLeast(2f)),
               )
+              AnnotationTool.CIRCLE -> drawOval(
+                color = Color(selectedColor),
+                topLeft = Offset(sx(minOf(s.x, c.x)), sy(minOf(s.y, c.y))),
+                size = Size(kotlin.math.abs(c.x - s.x) * w, kotlin.math.abs(c.y - s.y) * h),
+                style = Stroke(width = (0.006f * refSize).coerceAtLeast(2f)),
+              )
+              else -> Unit
             }
-            AnnotationTool.RECTANGLE -> drawRect(
-              color = Color(selectedColor),
-              topLeft = Offset(minOf(s.x, c.x) * w, minOf(s.y, c.y) * h),
-              size = Size(kotlin.math.abs(c.x - s.x) * w, kotlin.math.abs(c.y - s.y) * h),
-              style = Stroke(width = 4f),
-            )
-            AnnotationTool.CIRCLE -> drawOval(
-              color = Color(selectedColor),
-              topLeft = Offset(minOf(s.x, c.x) * w, minOf(s.y, c.y) * h),
-              size = Size(kotlin.math.abs(c.x - s.x) * w, kotlin.math.abs(c.y - s.y) * h),
-              style = Stroke(width = 4f),
-            )
-            else -> Unit
           }
         }
       }

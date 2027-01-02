@@ -123,33 +123,35 @@ fun CropEditorScreen(
     }
   }
 
-  fun runAutoDetect(targetBmp: Bitmap) {
+  fun runAutoDetect(targetBmp: Bitmap, isManualTap: Boolean = false) {
     isDetecting = true
+    isSnapped = false
     helperHint = if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
-      "Analyzing ID borders at high precision…"
+      "Detecting ID borders…"
     } else {
-      "Analyzing page borders at high precision…"
+      "Detecting page borders…"
     }
     scope.launch {
       val result = withContext(Dispatchers.Default) {
-        val detected = DocumentEdgeDetector.detectQuadOrNull(targetBmp, detectionMode)
-        if (detected != null && detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
-          val polished = DocumentEdgeDetector.refineIdCardQuadOrKeep(targetBmp, detected.quad)
-          detected.copy(quad = polished)
-        } else {
-          detected
-        }
+        DocumentEdgeDetector.detectQuadOrNull(targetBmp, detectionMode)
       }
       if (result != null) {
         quad = result.quad
         helperHint = if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
-          "ID borders detected & refined (${(result.confidence * 100).roundToInt()}%) — verify corners"
+          "ID borders locked (${(result.confidence * 100).roundToInt()}%) — verify corners"
         } else {
-          "Borders detected (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
+          "Page borders locked (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
+        }
+        if (isManualTap) {
+          isSnapped = true
+          kotlinx.coroutines.delay(900)
+          if (draggingIndex < 0) isSnapped = false
         }
       } else {
-        val ratio = targetBmp.width.toFloat() / targetBmp.height.coerceAtLeast(1)
-        quad = defaultInsetQuad(detectionMode, ratio, 1f)
+        if (!isManualTap || !DocumentEdgeDetector.isValidConvexQuad(quad)) {
+          val ratio = targetBmp.width.toFloat() / targetBmp.height.coerceAtLeast(1)
+          quad = defaultInsetQuad(detectionMode, ratio, 1f)
+        }
         helperHint = "No clear border found — drag the dots to the corners"
       }
       isDetecting = false
@@ -493,7 +495,7 @@ fun CropEditorScreen(
         testTag = "crop_autodetect_button",
       ) {
         val bmp = bitmap ?: return@EditorActionItem
-        if (!isDetecting) runAutoDetect(bmp)
+        if (!isDetecting) runAutoDetect(bmp, isManualTap = true)
       }
       EditorActionItem(
         icon = Icons.Rounded.MyLocation,

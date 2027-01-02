@@ -84,6 +84,7 @@ import com.example.ui.screens.EnhanceScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.IdCardStudioScreen
 import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.LicensesScreen
 import com.example.ui.screens.OcrExportScreen
 import com.example.ui.screens.PdfInspectionDialog
 import com.example.ui.screens.PrintStudioScreen
@@ -108,6 +109,7 @@ private object Routes {
   const val SETTINGS = "settings"
   const val ID_CARD = "id_card"
   const val QR = "qr"
+  const val LICENSES = "licenses"
   const val CAMERA = "camera/{target}"
   const val CROP = "crop/{pageId}"
   const val ID_CROP = "id_crop/{side}"
@@ -179,6 +181,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
   val idPaperColor by viewModel.idPaperColor.collectAsStateWithLifecycle()
   val recentJobs by viewModel.recentJobs.collectAsStateWithLifecycle()
   val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
+  val documentSizes by viewModel.documentSizes.collectAsStateWithLifecycle()
   val auditReport by viewModel.auditReport.collectAsStateWithLifecycle()
   val autoDetect by viewModel.autoDetectEnabled.collectAsStateWithLifecycle()
   val darkTheme by viewModel.darkThemeEnabled.collectAsStateWithLifecycle()
@@ -187,6 +190,8 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
 
   var inspectionDialogData by remember { mutableStateOf<PdfInspection?>(null) }
   var pendingIdImportSlot by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+  var pendingSafFile by remember { mutableStateOf<java.io.File?>(null) }
+  var pendingSafImages by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
 
   LaunchedEffect(Unit) {
     viewModel.events.collect { event ->
@@ -241,6 +246,56 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
       viewModel.inspectPdfUri(context, uri) { inspection ->
         inspectionDialogData = inspection
       }
+    }
+  }
+
+  val savePdfSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/pdf"),
+  ) { uri: Uri? ->
+    val src = pendingSafFile
+    pendingSafFile = null
+    if (uri != null && src != null) {
+      viewModel.copyExportToSaf(src, uri, src.name)
+    } else if (src != null) {
+      scope.launch { snackbarHostState.showSnackbar("Saved locally: ${src.name}") }
+    }
+  }
+
+  val saveDocxSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument(
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ),
+  ) { uri: Uri? ->
+    val src = pendingSafFile
+    pendingSafFile = null
+    if (uri != null && src != null) {
+      viewModel.copyExportToSaf(src, uri, src.name)
+    } else if (src != null) {
+      scope.launch { snackbarHostState.showSnackbar("Saved locally: ${src.name}") }
+    }
+  }
+
+  val saveSingleImageSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("image/jpeg"),
+  ) { uri: Uri? ->
+    val src = pendingSafFile
+    pendingSafFile = null
+    if (uri != null && src != null) {
+      viewModel.copyExportToSaf(src, uri, src.name)
+    } else if (src != null) {
+      scope.launch { snackbarHostState.showSnackbar("Saved locally: ${src.name}") }
+    }
+  }
+
+  val saveImagesTreeSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree(),
+  ) { treeUri: Uri? ->
+    val files = pendingSafImages
+    pendingSafImages = emptyList()
+    if (treeUri != null && files.isNotEmpty()) {
+      viewModel.copyExportsToSafTree(files, treeUri, "image/jpeg")
+    } else if (files.isNotEmpty()) {
+      scope.launch { snackbarHostState.showSnackbar("Exported ${files.size} image(s) to private exports/") }
     }
   }
 
@@ -312,6 +367,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
               Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 HomeScreen(
                   documents = documents,
+                  documentSizes = documentSizes,
                   onScanClick = { navController.navigate(Routes.camera("scan")) },
                   onGalleryClick = {
                     importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -343,6 +399,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                   documents = documents,
                   docCount = docCount,
                   totalPageCount = totalPages,
+                  documentSizes = documentSizes,
                   onScanClick = { navController.navigate(Routes.camera("scan")) },
                   onImportImagesClick = {
                     importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -368,7 +425,21 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                   onExportPdfWithOptions = { docId, opts, pwd ->
                     viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, share = true)
                   },
-                  onExportPdfToImages = viewModel::exportPdfToImages,
+                  onExportPdfToImages = { docId ->
+                    viewModel.exportPdfToImages(
+                      documentId = docId,
+                      action = com.example.ui.screens.ExportAction.SAVE_TO_FILES,
+                      onSavedToSafRequest = { files ->
+                        if (files.size == 1) {
+                          pendingSafFile = files.first()
+                          saveSingleImageSafLauncher.launch(files.first().name)
+                        } else {
+                          pendingSafImages = files
+                          saveImagesTreeSafLauncher.launch(null)
+                        }
+                      },
+                    )
+                  },
                   onOpenOcrExport = { docId -> navController.navigate(Routes.ocr(docId)) },
                   onOpenDocument = { docId -> navController.navigate(Routes.detail(docId)) },
                   onOpenCropDoc = { docId ->
@@ -408,10 +479,18 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onRunAudit = viewModel::runOfflineSecurityAudit,
                 onExportAuditReport = viewModel::exportAuditReport,
                 onPrintCalibrationSheet = { viewModel.exportCalibrationSheet(context, print = true) },
+                onOpenLicenses = { navController.navigate(Routes.LICENSES) },
                 onToggleDarkTheme = viewModel::setDarkTheme,
                 onToggleAutoDetect = viewModel::setAutoDetect,
                 onCleanTempCache = viewModel::clearTempCaches,
                 onBack = { goTab(Routes.HOME) },
+              )
+            }
+
+            composable(Routes.LICENSES) {
+              LicensesScreen(
+                onExportNotices = viewModel::exportOpenSourceNotices,
+                onBack = { navController.popBackStack() },
               )
             }
 
@@ -507,17 +586,17 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 },
                 autoDetectEnabled = autoDetect,
                 onToggleAutoDetect = viewModel::setAutoDetect,
-                onCaptured = { file, _ ->
+                onCaptured = { file, liveQuad ->
                   when {
                     target == "id_front" -> {
-                      viewModel.stageIdCardOriginal(isFront = true, imageFile = file) {
+                      viewModel.stageIdCardOriginal(isFront = true, imageFile = file, liveQuad = liveQuad) {
                         navController.navigate(Routes.idCrop("front")) {
                           popUpTo(Routes.camera(target)) { inclusive = true }
                         }
                       }
                     }
                     target == "id_back" -> {
-                      viewModel.stageIdCardOriginal(isFront = false, imageFile = file) {
+                      viewModel.stageIdCardOriginal(isFront = false, imageFile = file, liveQuad = liveQuad) {
                         navController.navigate(Routes.idCrop("back")) {
                           popUpTo(Routes.camera(target)) { inclusive = true }
                         }
@@ -529,7 +608,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                       navController.popBackStack()
                     }
                     else -> {
-                      viewModel.onImageCaptured(file) { _, pageId ->
+                      viewModel.onImageCaptured(file, liveQuad) { _, pageId ->
                         navController.navigate(Routes.crop(pageId)) {
                           popUpTo(Routes.camera(target)) { inclusive = true }
                         }
@@ -599,8 +678,8 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 detectionMode = com.example.engine.scan.DocumentEdgeDetector.DetectionMode.ID_CARD,
                 autoDetectEnabled = autoDetect,
                 onToggleAutoDetect = viewModel::setAutoDetect,
-                onCaptured = { file, _ ->
-                  viewModel.stageIdCardSlotOriginal(cardId = cardId, isFront = isFront, imageFile = file) {
+                onCaptured = { file, liveQuad ->
+                  viewModel.stageIdCardSlotOriginal(cardId = cardId, isFront = isFront, imageFile = file, liveQuad = liveQuad) {
                     navController.navigate(Routes.idSlotCrop(cardId, side)) {
                       popUpTo(Routes.idCam(cardId, side)) { inclusive = true }
                     }
@@ -701,12 +780,44 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
               arguments = listOf(navArgument("pageId") { type = NavType.StringType }),
             ) { entry ->
               val pageId = entry.arguments?.getString("pageId") ?: return@composable
+              var activeDocId by remember(pageId) { mutableStateOf<String?>(null) }
+              LaunchedEffect(pageId) {
+                val p = viewModel.repository.getPage(pageId)
+                if (p != null) activeDocId = p.documentId
+              }
+              val docPages by remember(activeDocId) {
+                activeDocId?.let { viewModel.repository.observePages(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
+              }.collectAsStateWithLifecycle(initialValue = emptyList())
+              val currentIndex = docPages.indexOfFirst { it.id == pageId }
+              val pageLabel = if (currentIndex >= 0 && docPages.isNotEmpty()) {
+                "Page ${currentIndex + 1} of ${docPages.size}"
+              } else {
+                "Page 1 of 1"
+              }
+              val prevPageId = docPages.getOrNull(currentIndex - 1)?.id
+              val nextPageId = docPages.getOrNull(currentIndex + 1)?.id
+
               EnhanceScreen(
                 pageId = pageId,
-                previewEnhancement = viewModel::previewEnhancement,
-                onSave = { filter, profile, paperColor, applyAll ->
-                  viewModel.saveEnhancement(pageId, filter, profile, paperColor, applyAll) {
+                pageIndexLabel = pageLabel,
+                loadEnhanceSource = viewModel::loadEnhanceSource,
+                onSave = { filter, profile, adjustments, applyAll ->
+                  viewModel.saveEnhancementWithAdjustments(pageId, filter, profile, adjustments, applyAll) {
                     navController.popBackStack()
+                  }
+                },
+                onPrevPage = prevPageId?.let { target ->
+                  {
+                    navController.navigate(Routes.enhance(target)) {
+                      popUpTo(Routes.enhance(pageId)) { inclusive = true }
+                    }
+                  }
+                },
+                onNextPage = nextPageId?.let { target ->
+                  {
+                    navController.navigate(Routes.enhance(target)) {
+                      popUpTo(Routes.enhance(pageId)) { inclusive = true }
+                    }
                   }
                 },
                 onGoToCrop = {
@@ -715,6 +826,16 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                   }
                 },
                 onRotate = { viewModel.rotatePage(pageId, 90) },
+                onRetake = {
+                  val target = activeDocId?.let { "add_$it" } ?: "scan"
+                  navController.navigate(Routes.camera(target)) {
+                    popUpTo(Routes.enhance(pageId)) { inclusive = true }
+                  }
+                },
+                onDelete = {
+                  viewModel.deletePage(pageId)
+                  navController.popBackStack()
+                },
                 onBack = { navController.popBackStack() },
               )
             }
@@ -742,11 +863,58 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onRotatePage = { pageId -> viewModel.rotatePage(pageId, 90) },
                 onMovePage = { pageId, dir -> viewModel.movePage(docId, pageId, dir) },
                 onDeletePage = viewModel::deletePage,
-                onExportPdf = { opts, pwd, share, wa ->
-                  viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, share = share, shareToWhatsApp = wa)
+                onExportPdf = { opts, pwd, action ->
+                  when (action) {
+                    com.example.ui.screens.ExportAction.WHATSAPP ->
+                      viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, shareToWhatsApp = true)
+                    com.example.ui.screens.ExportAction.SHARE ->
+                      viewModel.exportDocumentPdf(context, docId, options = opts, password = pwd, share = true)
+                    com.example.ui.screens.ExportAction.SAVE_TO_FILES ->
+                      viewModel.exportDocumentPdf(
+                        context = context,
+                        documentId = docId,
+                        options = opts,
+                        password = pwd,
+                        onSavedToSafRequest = { file ->
+                          pendingSafFile = file
+                          savePdfSafLauncher.launch(file.name)
+                        },
+                      )
+                  }
                 },
-                onExportImages = { viewModel.exportPdfToImages(docId) },
-                onExportDocx = { viewModel.exportTranscript(docId, "DOCX", share = true) },
+                onExportImages = { action ->
+                  viewModel.exportPdfToImages(
+                    documentId = docId,
+                    action = action,
+                    onSavedToSafRequest = { files ->
+                      if (files.size == 1) {
+                        pendingSafFile = files.first()
+                        saveSingleImageSafLauncher.launch(files.first().name)
+                      } else {
+                        pendingSafImages = files
+                        saveImagesTreeSafLauncher.launch(null)
+                      }
+                    },
+                  )
+                },
+                onExportDocx = { action ->
+                  when (action) {
+                    com.example.ui.screens.ExportAction.WHATSAPP ->
+                      viewModel.exportTranscript(docId, "DOCX", share = false, shareToWhatsApp = true)
+                    com.example.ui.screens.ExportAction.SHARE ->
+                      viewModel.exportTranscript(docId, "DOCX", share = true)
+                    com.example.ui.screens.ExportAction.SAVE_TO_FILES ->
+                      viewModel.exportTranscript(
+                        documentId = docId,
+                        format = "DOCX",
+                        share = false,
+                        onSavedToSafRequest = { file, _ ->
+                          pendingSafFile = file
+                          saveDocxSafLauncher.launch(file.name)
+                        },
+                      )
+                  }
+                },
                 onPrintStudio = { navController.navigate(Routes.print(docId)) },
                 onInspectPdf = {
                   viewModel.inspectDocumentPdf(docId) { inspection ->
@@ -818,6 +986,13 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onSaveTranscript = viewModel::saveTranscript,
                 onExportFormat = { fmt -> viewModel.exportTranscript(docId, fmt, share = true) },
                 onExtractPdfText = { onDone -> viewModel.extractEmbeddedPdfText(docId, onDone) },
+                onRunPageOcr = { pageId, lang, dewarp, onDone ->
+                  viewModel.runPageOcr(pageId, lang, dewarp, onDone)
+                },
+                onRunAllOcr = { lang, dewarp, onDone ->
+                  viewModel.runDocumentOcr(docId, lang, dewarp, onDone)
+                },
+                onCopied = { scope.launch { snackbarHostState.showSnackbar("Copied text to clipboard") } },
                 onBack = { navController.popBackStack() },
               )
             }

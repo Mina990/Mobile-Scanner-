@@ -13,6 +13,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "documents")
@@ -55,6 +57,7 @@ data class PageEntity(
   val thumbnailPath: String?,
   val filterType: String = "ORIGINAL",
   val enhanceProfile: String = "DOCUMENT",
+  val adjustmentsJson: String? = null,
   val cropJson: String? = null,
   val annotationsJson: String? = null,
   val ocrTranscript: String? = null,
@@ -205,7 +208,7 @@ interface ExportJobDao {
     IdCardSessionEntity::class,
     ExportJobEntity::class,
   ],
-  version = 1,
+  version = 2,
   exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -218,13 +221,22 @@ abstract class AppDatabase : RoomDatabase() {
   companion object {
     @Volatile private var instance: AppDatabase? = null
 
+    val MIGRATION_1_2 = object : Migration(1, 2) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE pages ADD COLUMN adjustmentsJson TEXT")
+      }
+    }
+
     fun getInstance(context: Context): AppDatabase {
       return instance ?: synchronized(this) {
         instance ?: Room.databaseBuilder(
           context.applicationContext,
           AppDatabase::class.java,
           "clearscan.db",
-        ).build().also { instance = it }
+        )
+          .addMigrations(MIGRATION_1_2)
+          .build()
+          .also { instance = it }
       }
     }
   }

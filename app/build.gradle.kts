@@ -92,6 +92,7 @@ dependencies {
   implementation(libs.opencv)
   implementation(libs.pdfbox.android)
   implementation(libs.zxing.core)
+  implementation(libs.tesseract4android)
 
   // Removed per approved OI-07 offline-first decision (zero cloud, network, AI, or tracking deps):
   // firebase-bom, firebase-ai, firebase-appcheck-*, firebase-firestore, firebase-auth,

@@ -76,6 +76,12 @@ import com.example.ui.theme.TileEmerald
 import com.example.ui.theme.WhatsAppGreen
 import java.io.File
 
+enum class ExportAction {
+  SAVE_TO_FILES,
+  SHARE,
+  WHATSAPP,
+}
+
 @Composable
 fun DocumentDetailScreen(
   document: DocumentEntity?,
@@ -90,9 +96,9 @@ fun DocumentDetailScreen(
   onRotatePage: (String) -> Unit,
   onMovePage: (String, Int) -> Unit,
   onDeletePage: (String) -> Unit,
-  onExportPdf: (PrecisionPdfWriter.PdfExportOptions, String?, Boolean, Boolean) -> Unit,
-  onExportImages: () -> Unit,
-  onExportDocx: () -> Unit,
+  onExportPdf: (PrecisionPdfWriter.PdfExportOptions, String?, ExportAction) -> Unit,
+  onExportImages: (ExportAction) -> Unit,
+  onExportDocx: (ExportAction) -> Unit,
   onPrintStudio: () -> Unit,
   onInspectPdf: () -> Unit,
 ) {
@@ -490,9 +496,9 @@ fun DocumentDetailScreen(
             testTag = "detail_share_whatsapp",
             onClick = {
               when (exportTab) {
-                "Images" -> onExportImages()
-                "Word" -> onExportDocx()
-                else -> onExportPdf(exportOpts, activePwd, false, true)
+                "Images" -> onExportImages(ExportAction.WHATSAPP)
+                "Word" -> onExportDocx(ExportAction.WHATSAPP)
+                else -> onExportPdf(exportOpts, activePwd, ExportAction.WHATSAPP)
               }
             },
             modifier = Modifier.weight(1.1f),
@@ -505,9 +511,9 @@ fun DocumentDetailScreen(
             testTag = "detail_save_button",
             onClick = {
               when (exportTab) {
-                "Images" -> onExportImages()
-                "Word" -> onExportDocx()
-                else -> onExportPdf(exportOpts, activePwd, false, false)
+                "Images" -> onExportImages(ExportAction.SAVE_TO_FILES)
+                "Word" -> onExportDocx(ExportAction.SAVE_TO_FILES)
+                else -> onExportPdf(exportOpts, activePwd, ExportAction.SAVE_TO_FILES)
               }
             },
             modifier = Modifier.weight(1f),
@@ -529,9 +535,9 @@ fun DocumentDetailScreen(
             testTag = "detail_share_button",
             onClick = {
               when (exportTab) {
-                "Images" -> onExportImages()
-                "Word" -> onExportDocx()
-                else -> onExportPdf(exportOpts, activePwd, true, false)
+                "Images" -> onExportImages(ExportAction.SHARE)
+                "Word" -> onExportDocx(ExportAction.SHARE)
+                else -> onExportPdf(exportOpts, activePwd, ExportAction.SHARE)
               }
             },
             modifier = Modifier.weight(1f),
@@ -558,6 +564,8 @@ fun DocumentDetailScreen(
 
   if (showPasswordDialog) {
     var tmpPwd by remember { mutableStateOf(pdfPassword) }
+    var confirmPwd by remember { mutableStateOf(pdfPassword) }
+    val mismatch = confirmPwd.isNotEmpty() && tmpPwd != confirmPwd
     AlertDialog(
       onDismissRequest = { showPasswordDialog = false },
       title = { Text("Lock PDF with Password") },
@@ -571,11 +579,20 @@ fun DocumentDetailScreen(
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
           )
+          OutlinedTextField(
+            value = confirmPwd,
+            onValueChange = { confirmPwd = it },
+            label = { Text("Confirm password") },
+            visualTransformation = PasswordVisualTransformation(),
+            isError = mismatch,
+            supportingText = if (mismatch) { { Text("Passwords do not match") } } else null,
+            singleLine = true,
+          )
         }
       },
       confirmButton = {
         TextButton(
-          enabled = tmpPwd.length >= 4,
+          enabled = tmpPwd.length >= 4 && tmpPwd == confirmPwd,
           onClick = { pdfPassword = tmpPwd; lockWithPassword = true; showPasswordDialog = false },
         ) { Text("Enable Lock") }
       },
@@ -625,7 +642,7 @@ private fun PageToolPill(
       else -> ObsidianElevated
     },
     modifier = Modifier
-      .height(40.dp)
+      .height(48.dp)
       .testTag(tag),
   ) {
     Box(

@@ -120,17 +120,31 @@ fun PrintStudioScreen(
   }
 
   var previewBmp by remember(pages.firstOrNull()?.id) { mutableStateOf<Bitmap?>(null) }
+  var sourceImgSize by remember(pages.firstOrNull()?.id) { mutableStateOf<Pair<Int, Int>?>(null) }
 
   LaunchedEffect(pages.firstOrNull()?.id, pages.firstOrNull()?.processedPath) {
     val first = pages.firstOrNull()
     val path = first?.processedPath?.takeIf { File(it).exists() } ?: first?.originalPath
-    previewBmp = withContext(Dispatchers.IO) {
+    val loadedPair = withContext(Dispatchers.IO) {
       if (path.isNullOrBlank() || !File(path).exists()) return@withContext null
       val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       BitmapFactory.decodeFile(path, o)
+      val origW = o.outWidth
+      val origH = o.outHeight
       var sample = 1
-      while (maxOf(o.outWidth, o.outHeight) / sample > 640) sample *= 2
-      BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+      while (maxOf(origW, origH) / sample > 640) sample *= 2
+      val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+      if (bmp != null) Triple(bmp, origW, origH) else null
+    }
+    val old = previewBmp
+    previewBmp = loadedPair?.first
+    sourceImgSize = loadedPair?.let { it.second to it.third }
+    if (old != null && old !== loadedPair?.first && !old.isRecycled) old.recycle()
+  }
+
+  androidx.compose.runtime.DisposableEffect(Unit) {
+    onDispose {
+      previewBmp?.takeIf { !it.isRecycled }?.recycle()
     }
   }
 
@@ -141,7 +155,21 @@ fun PrintStudioScreen(
     if (isLandscape) 1f / base else base
   }
 
-  val overflowWarning = paperSize == PdfPageSize.PHOTO_4X6 && scaleMode == "Actual size"
+  // Real physical overflow detection using FULL source pixels at 200 DPI (matching PDF export)
+  val actualSizeRatioW = remember(paperSize, orientation, sourceImgSize, paperAspect) {
+    val (ow, _) = sourceImgSize ?: return@remember 0f
+    val paperWmm = if (paperAspect > 1f) maxOf(paperSize.widthMm, paperSize.heightMm) else minOf(paperSize.widthMm, paperSize.heightMm)
+    val imgWmmAt200Dpi = ow * 25.4 / 200.0
+    (imgWmmAt200Dpi / paperWmm.coerceAtLeast(1.0)).toFloat()
+  }
+  val actualSizeRatioH = remember(paperSize, orientation, sourceImgSize, paperAspect) {
+    val (_, oh) = sourceImgSize ?: return@remember 0f
+    val paperHmm = if (paperAspect > 1f) minOf(paperSize.widthMm, paperSize.heightMm) else maxOf(paperSize.widthMm, paperSize.heightMm)
+    val imgHmmAt200Dpi = oh * 25.4 / 200.0
+    (imgHmmAt200Dpi / paperHmm.coerceAtLeast(1.0)).toFloat()
+  }
+  val overflowWarning = (scaleMode == "Actual size" && (actualSizeRatioW > 1.02f || actualSizeRatioH > 1.02f)) ||
+    (scaleMode == "Custom" && customScale > 1.02f)
 
   LazyColumn(
     modifier = Modifier
@@ -236,9 +264,9 @@ fun PrintStudioScreen(
             val drawH: Float
             when (scaleMode) {
               "Actual size" -> {
-                val baseScale = minOf(innerW / bmp.width, innerH / bmp.height)
-                drawW = bmp.width * baseScale
-                drawH = bmp.height * baseScale
+                // Physical actual-size preview relative to selected sheet dimensions
+                drawW = size.width * actualSizeRatioW.coerceAtLeast(0.15f)
+                drawH = size.height * actualSizeRatioH.coerceAtLeast(0.15f)
               }
               "Custom" -> {
                 val baseScale = minOf(innerW / bmp.width, innerH / bmp.height) * customScale
@@ -271,7 +299,11 @@ fun PrintStudioScreen(
     if (overflowWarning) {
       item {
         Text(
-          text = "The page is bigger than the paper — choose \"Fit to paper\" to print all of it.",
+          text = if (scaleMode == "Custom") {
+            "Custom scale above 100% will crop page edges to fit ${paperSize.shortLabel}."
+          } else {
+            "Actual size exceeds ${paperSize.shortLabel} — choose \"Fit to paper\" to print the full page."
+          },
           style = MaterialTheme.typography.bodySmall,
           color = OrangePrimary,
         )
@@ -386,7 +418,7 @@ private fun OptionPillRow(
           shape = RoundedCornerShape(12.dp),
           color = if (isSel) OrangePrimary else ObsidianSurface,
           modifier = Modifier
-            .height(44.dp)
+            .height(48.dp)
             .border(
               width = 1.dp,
               color = if (isSel) OrangePrimary else MaterialTheme.colorScheme.outlineVariant,

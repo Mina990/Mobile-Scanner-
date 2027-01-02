@@ -31,12 +31,12 @@ data class DocumentQuad(
 
 enum class FilterType(val displayName: String, val description: String) {
   ORIGINAL("Original", "Unmodified captured image"),
-  NATURAL("Natural", "Gentle balanced contrast"),
-  MAGIC_COLOR("Magic color", "Balanced lighting with color protection"),
-  BLACK_WHITE("B&W", "Adaptive Gaussian threshold (documents)"),
-  GRAYSCALE("Grayscale", "Tonal luminance preservation"),
-  SHARP_TEXT("Sharp text", "Crisp text edges without halos"),
-  INK_SAVER("Ink saver", "Lighter background to reduce toner"),
+  NATURAL("Natural", "Balanced lighting & subtle paper white balance"),
+  MAGIC_COLOR("Magic color", "Clean white paper, vivid ink & stamps"),
+  BLACK_WHITE("B&W", "Anti-aliased crisp black & white print"),
+  GRAYSCALE("Grayscale", "Even illumination & smooth gray levels"),
+  SHARP_TEXT("Sharp text", "Clean white paper with edge-gated sharpness"),
+  INK_SAVER("Ink saver", "Smooth white background to reduce toner"),
 }
 
 enum class EnhanceProfile(val displayName: String, val defaultFilter: FilterType) {

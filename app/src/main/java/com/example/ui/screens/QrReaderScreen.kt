@@ -94,8 +94,14 @@ fun QrReaderScreen(
     if (uri != null) {
       scope.launch {
         val res = withContext(Dispatchers.IO) {
+          val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
           context.contentResolver.openInputStream(uri)?.use { stream ->
-            val bmp = BitmapFactory.decodeStream(stream)
+            BitmapFactory.decodeStream(stream, null, bounds)
+          }
+          val sample = QrDecoder.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension = 1600)
+          val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+          context.contentResolver.openInputStream(uri)?.use { stream ->
+            val bmp = BitmapFactory.decodeStream(stream, null, decodeOpts)
             bmp?.let { QrDecoder.decodeBitmap(it).also { _ -> bmp.recycle() } }
           }
         }
@@ -160,9 +166,17 @@ fun QrReaderScreen(
                     val plane = proxy.planes.firstOrNull()
                     if (plane != null) {
                       val buf = plane.buffer
+                      buf.rewind()
                       val bytes = ByteArray(buf.remaining())
                       buf.get(bytes)
-                      val found = QrDecoder.decodeYuv(bytes, proxy.width, proxy.height)
+                      val found = QrDecoder.decodeYuv(
+                        planeBytes = bytes,
+                        width = proxy.width,
+                        height = proxy.height,
+                        rowStride = plane.rowStride,
+                        pixelStride = plane.pixelStride,
+                        rotationDegrees = proxy.imageInfo.rotationDegrees,
+                      )
                       if (found != null) decodedResult = found
                     }
                   } finally {

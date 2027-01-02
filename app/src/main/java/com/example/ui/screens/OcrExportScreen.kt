@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -16,28 +19,36 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,15 +56,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.data.DocumentEntity
 import com.example.core.data.PageEntity
+import com.example.engine.ocr.OcrLanguage
+import com.example.engine.ocr.OcrResult
 import com.example.ui.components.LocalBitmapThumbnail
 import com.example.ui.components.NoticeBanner
 import java.io.File
+import java.util.Locale
 
 @Composable
 fun OcrExportScreen(
@@ -62,19 +78,36 @@ fun OcrExportScreen(
   onSaveTranscript: (String, String) -> Unit,
   onExportFormat: (String) -> Unit,
   onExtractPdfText: ((List<String>) -> Unit) -> Unit = {},
+  onRunPageOcr: (String, OcrLanguage, Boolean, (OcrResult) -> Unit) -> Unit = { _, _, _, _ -> },
+  onRunAllOcr: (OcrLanguage, Boolean, (Map<String, OcrResult>) -> Unit) -> Unit = { _, _, _ -> },
+  onCopied: () -> Unit = {},
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
+  val context = LocalContext.current
 
   var selectedIdx by remember { mutableIntStateOf(0) }
+  var selectedLang by remember { mutableStateOf(OcrLanguage.ARABIC_ENGLISH) }
+  var autoDewarp by remember { mutableStateOf(true) }
   val activePage = pages.getOrNull(selectedIdx)
   var extractedPdfPages by remember(document?.id) { mutableStateOf<List<String>>(emptyList()) }
+  val ocrMetaByPage = remember(document?.id) { mutableStateMapOf<String, OcrResult>() }
   var transcriptText by remember(activePage?.id, extractedPdfPages) {
-    mutableStateOf(activePage?.ocrTranscript.orEmpty().ifBlank { extractedPdfPages.getOrNull(selectedIdx).orEmpty() })
+    mutableStateOf(
+      activePage?.ocrTranscript.orEmpty()
+        .ifBlank { extractedPdfPages.getOrNull(selectedIdx).orEmpty() }
+    )
   }
 
   LaunchedEffect(pages.size) {
     if (selectedIdx >= pages.size && pages.isNotEmpty()) selectedIdx = pages.lastIndex
+  }
+
+  LaunchedEffect(activePage?.id, activePage?.ocrTranscript) {
+    val dbText = activePage?.ocrTranscript.orEmpty()
+    if (dbText.isNotBlank() && transcriptText.isBlank()) {
+      transcriptText = dbText
+    }
   }
 
   Column(
@@ -94,7 +127,7 @@ fun OcrExportScreen(
         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
       }
       Column(modifier = Modifier.weight(1f)) {
-        Text("Transcript & Export", style = MaterialTheme.typography.titleMedium)
+        Text("Offline OCR & Export", style = MaterialTheme.typography.titleMedium)
         document?.let {
           Text(
             it.title,
@@ -114,8 +147,113 @@ fun OcrExportScreen(
     ) {
       NoticeBanner(
         text = stringResource(R.string.ocr_gate_notice),
-        isWarning = true,
+        isWarning = false,
       )
+
+      if (pages.isNotEmpty()) {
+        Card(
+          shape = MaterialTheme.shapes.large,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                Icons.Rounded.DocumentScanner,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                "Tesseract Offline OCR (Arabic + English)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+
+            LazyRow(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              items(OcrLanguage.entries) { lang ->
+                FilterChip(
+                  selected = selectedLang == lang,
+                  onClick = { selectedLang = lang },
+                  label = { Text(lang.displayName) },
+                  modifier = Modifier.testTag("ocr_lang_${lang.name.lowercase()}"),
+                )
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("Flatten curves & creases before OCR", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                Text(
+                  "Improves accuracy on bowed book pages & shadows",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = autoDewarp,
+                onCheckedChange = { autoDewarp = it },
+                modifier = Modifier.testTag("ocr_auto_dewarp_switch"),
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Button(
+                onClick = {
+                  activePage?.let { p ->
+                    onRunPageOcr(p.id, selectedLang, autoDewarp) { res ->
+                      ocrMetaByPage[p.id] = res
+                      transcriptText = res.text
+                    }
+                  }
+                },
+                enabled = activePage != null,
+                modifier = Modifier
+                  .weight(1.2f)
+                  .height(48.dp)
+                  .testTag("ocr_run_page_button"),
+              ) {
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (pages.size > 1) "Scan Page ${selectedIdx + 1}" else "Recognize Text")
+              }
+              if (pages.size > 1) {
+                FilledTonalButton(
+                  onClick = {
+                    onRunAllOcr(selectedLang, autoDewarp) { results ->
+                      ocrMetaByPage.putAll(results)
+                      activePage?.id?.let { id ->
+                        results[id]?.let { transcriptText = it.text }
+                      }
+                    }
+                  },
+                  modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("ocr_run_all_button"),
+                ) {
+                  Text("All (${pages.size})")
+                }
+              }
+            }
+          }
+        }
+      }
 
       if (!document?.originalPdfPath.isNullOrBlank()) {
         FilledTonalButton(
@@ -169,11 +307,20 @@ fun OcrExportScreen(
             .background(MaterialTheme.colorScheme.surfaceContainer),
         )
 
+        ocrMetaByPage[p.id]?.let { meta ->
+          Text(
+            "Recognized offline • ${meta.language.displayName} • ${meta.meanConfidence}% confidence • ${String.format(Locale.US, "%.1f", meta.durationMs / 1000f)}s",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.testTag("ocr_confidence_label"),
+          )
+        }
+
         OutlinedTextField(
           value = transcriptText,
           onValueChange = { transcriptText = it },
-          label = { Text("Page ${selectedIdx + 1} Text Transcript (English / Latin)") },
-          placeholder = { Text("Enter or proofread page text locally for TXT, DOCX, or Searchable PDF export…") },
+          label = { Text("Page ${selectedIdx + 1} Text (${selectedLang.displayName})") },
+          placeholder = { Text("Tap Recognize Text above or edit/proofread text locally…") },
           minLines = 6,
           maxLines = 14,
           modifier = Modifier
@@ -181,16 +328,37 @@ fun OcrExportScreen(
             .testTag("ocr_transcript_input"),
         )
 
-        Button(
-          onClick = { onSaveTranscript(p.id, transcriptText) },
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp)
-            .testTag("ocr_save_transcript_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(8.dp))
-          Text("Save Transcript Locally")
+          OutlinedButton(
+            onClick = {
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+              cm.setPrimaryClip(ClipData.newPlainText("ClearScan Transcript", transcriptText))
+              onCopied()
+            },
+            enabled = transcriptText.isNotBlank(),
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("ocr_copy_text_button"),
+          ) {
+            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Copy")
+          }
+          Button(
+            onClick = { onSaveTranscript(p.id, transcriptText) },
+            modifier = Modifier
+              .weight(1.4f)
+              .height(48.dp)
+              .testTag("ocr_save_transcript_button"),
+          ) {
+            Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Save Locally")
+          }
         }
       } ?: if (extractedPdfPages.isNotEmpty()) {
         LazyRow(
@@ -217,6 +385,22 @@ fun OcrExportScreen(
           readOnly = true,
           modifier = Modifier.fillMaxWidth().testTag("ocr_extracted_pdf_output"),
         )
+        OutlinedButton(
+          onClick = {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("ClearScan Extracted PDF Text", transcriptText))
+            onCopied()
+          },
+          enabled = transcriptText.isNotBlank(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("ocr_copy_extracted_pdf_button"),
+        ) {
+          Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("Copy Extracted Page Text")
+        }
       } else Text(
         "No raster pages are available. For digital PDFs, tap Extract Embedded PDF Text above.",
         style = MaterialTheme.typography.bodyMedium,

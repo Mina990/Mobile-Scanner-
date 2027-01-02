@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -46,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +68,7 @@ import com.example.R
 import com.example.core.data.DocumentEntity
 import com.example.ui.components.LocalBitmapThumbnail
 import com.example.ui.components.OfflineStatusPill
+import com.example.ui.components.formatBytes
 import com.example.ui.components.formatShortDate
 
 private enum class LibraryFilter(val label: String) {
@@ -80,6 +83,7 @@ fun LibraryScreen(
   documents: List<DocumentEntity>,
   docCount: Int,
   totalPageCount: Int,
+  documentSizes: Map<String, Long> = emptyMap(),
   onScanClick: () -> Unit,
   onImportImagesClick: () -> Unit,
   onImportPdfClick: () -> Unit,
@@ -92,6 +96,7 @@ fun LibraryScreen(
 ) {
   var searchQuery by remember { mutableStateOf("") }
   var selectedFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+  var documentToDelete by remember { mutableStateOf<DocumentEntity?>(null) }
 
   val filtered = remember(documents, searchQuery, selectedFilter) {
     documents.filter { doc ->
@@ -252,9 +257,10 @@ fun LibraryScreen(
         items(filtered, key = { it.id }) { doc ->
           DocumentRowCard(
             doc = doc,
+            sizeBytes = documentSizes[doc.id] ?: 0L,
             onClick = { onDocumentClick(doc.id) },
             onToggleFavorite = { onToggleFavorite(doc.id) },
-            onDelete = { onDeleteDocument(doc.id) },
+            onDelete = { documentToDelete = doc },
           )
         }
       }
@@ -270,6 +276,32 @@ fun LibraryScreen(
         .align(Alignment.BottomEnd)
         .padding(end = 16.dp, bottom = 16.dp)
         .testTag("fab_scan_document"),
+    )
+  }
+
+  documentToDelete?.let { target ->
+    AlertDialog(
+      onDismissRequest = { documentToDelete = null },
+      title = { Text("Delete document?") },
+      text = {
+        Text("\"${target.title}\" and all its pages will be permanently removed from this device.")
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            onDeleteDocument(target.id)
+            documentToDelete = null
+          },
+          modifier = Modifier.testTag("library_confirm_delete_button"),
+        ) {
+          Text("Delete", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { documentToDelete = null }) {
+          Text("Cancel")
+        }
+      },
     )
   }
 }
@@ -372,6 +404,7 @@ private fun EmptyLibraryCard(hasAnyDocuments: Boolean, onScanClick: () -> Unit) 
 @Composable
 private fun DocumentRowCard(
   doc: DocumentEntity,
+  sizeBytes: Long,
   onClick: () -> Unit,
   onToggleFavorite: () -> Unit,
   onDelete: () -> Unit,
@@ -441,7 +474,10 @@ private fun DocumentRowCard(
             }
           }
           Text(
-            text = "${doc.pageCount} ${if (doc.pageCount == 1) "page" else "pages"}",
+            text = buildString {
+              append("${doc.pageCount} ${if (doc.pageCount == 1) "page" else "pages"}")
+              if (sizeBytes > 0L) append(" • ${formatBytes(sizeBytes)}")
+            },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

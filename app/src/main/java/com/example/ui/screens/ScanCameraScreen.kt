@@ -274,18 +274,18 @@ fun ScanCameraScreen(
                     val planes = proxy.planes
                     val yPlane = planes.getOrNull(0)
                     if (yPlane != null) {
-                      val yBuf = yPlane.buffer
+                      val yBuf = yPlane.buffer.duplicate().apply { rewind() }
                       val yBytes = ByteArray(yBuf.remaining())
                       yBuf.get(yBytes)
 
                       val uPlane = planes.getOrNull(1)
                       val uBytes = uPlane?.let { p ->
-                        val b = p.buffer
+                        val b = p.buffer.duplicate().apply { rewind() }
                         ByteArray(b.remaining()).also { b.get(it) }
                       }
                       val vPlane = planes.getOrNull(2)
                       val vBytes = vPlane?.let { p ->
-                        val b = p.buffer
+                        val b = p.buffer.duplicate().apply { rewind() }
                         ByteArray(b.remaining()).also { b.get(it) }
                       }
 
@@ -582,6 +582,11 @@ fun ScanCameraScreen(
           .background(if (isCapturing) Color.Gray else OrangePrimary, CircleShape)
           .clickable(enabled = !isCapturing && cameraError == null) {
             val capture = imageCaptureRef ?: return@clickable
+            val lockedAtCapture = if (autoDetectEnabled) {
+              detectedQuad?.takeIf { DocumentEdgeDetector.isValidConvexQuad(it) }
+            } else {
+              null
+            }
             isCapturing = true
             val outFile = File(context.cacheDir, "capture_${System.currentTimeMillis()}.jpg")
             val opts = ImageCapture.OutputFileOptions.Builder(outFile).build()
@@ -591,8 +596,7 @@ fun ScanCameraScreen(
               object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                   isCapturing = false
-                  // Always pass null so full-resolution EXIF-corrected OpenCV detection runs on the saved photo (FR-CAM-004)
-                  onCaptured(outFile, null)
+                  onCaptured(outFile, lockedAtCapture)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
