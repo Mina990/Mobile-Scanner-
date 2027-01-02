@@ -92,6 +92,172 @@ object DocumentEdgeDetector {
   }
 
   /**
+   * Lightweight fused luminance + LAB color-jump edge map for instant (< 0.1ms) magnetic
+   * corner and whole-edge snapping while the user drags dots in [CropEditorScreen].
+   */
+  class EdgeSnapMap(
+    val width: Int,
+    val height: Int,
+    private val fusedGrad: FloatArray,
+    private val gxAbs: FloatArray,
+    private val gyAbs: FloatArray,
+  ) {
+    /**
+     * Searches within [radiusNorm] around ([normX], [normY]) for the strongest real edge or
+     * corner intersection. Strongly boosts two-axis corner junctions so dots magnetically click
+     * onto card/paper corners! Returns Pair(snappedPoint, didSnap).
+     */
+    fun snapCorner(normX: Float, normY: Float, radiusNorm: Float = 0.032f): Pair<NormPoint, Boolean> {
+      val cx = normX * (width - 1)
+      val cy = normY * (height - 1)
+      val radPx = max(4, (min(width, height) * radiusNorm).toInt())
+      val minX = (cx - radPx).toInt().coerceIn(1, width - 2)
+      val maxX = (cx + radPx).toInt().coerceIn(1, width - 2)
+      val minY = (cy - radPx).toInt().coerceIn(1, height - 2)
+      val maxY = (cy + radPx).toInt().coerceIn(1, height - 2)
+
+      var bestScore = 0.24f
+      var bestX = cx
+      var bestY = cy
+      var snapped = false
+      val radSq = (radPx * radPx).toFloat().coerceAtLeast(1f)
+
+      for (y in minY..maxY) {
+        val row = y * width
+        val dy = y - cy
+        for (x in minX..maxX) {
+          val dx = x - cx
+          val dSq = dx * dx + dy * dy
+          if (dSq > radSq) continue
+          val idx = row + x
+          val g = fusedGrad[idx]
+          if (g < 0.22f) continue
+
+          // Boost genuine corners where BOTH horizontal & vertical edge gradients peak nearby
+          val ax = gxAbs[idx]
+          val ay = gyAbs[idx]
+          val cornerBoost = 1f + 0.55f * min(ax, ay)
+          val prox = 1f - 0.35f * (dSq / radSq)
+          val score = g * cornerBoost * prox
+          if (score > bestScore) {
+            bestScore = score
+            bestX = x.toFloat()
+            bestY = y.toFloat()
+            snapped = true
+          }
+        }
+      }
+      if (!snapped) return NormPoint(normX, normY) to false
+      return NormPoint(
+        (bestX / (width - 1).coerceAtLeast(1)).coerceIn(0.004f, 0.996f),
+        (bestY / (height - 1).coerceAtLeast(1)).coerceIn(0.004f, 0.996f),
+      ) to true
+    }
+
+    /**
+     * Searches perpendicular to segment ([a], [b]) within [searchNorm] for the consensus edge ridge
+     * offset. Magnetically aligns an entire dragged side right onto a paper or ID card border!
+     */
+    fun snapEdge(a: NormPoint, b: NormPoint, searchNorm: Float = 0.026f): Triple<NormPoint, NormPoint, Boolean> {
+      val ax = a.x * (width - 1); val ay = a.y * (height - 1)
+      val bx = b.x * (width - 1); val by = b.y * (height - 1)
+      val len = hypot((bx - ax).toDouble(), (by - ay).toDouble())
+      if (len < 12.0) return Triple(a, b, false)
+      val tx = (bx - ax) / len
+      val ty = (by - ay) / len
+      val nx = -ty
+      val ny = tx
+      val searchPx = max(3, (min(width, height) * searchNorm).toInt())
+
+      var bestShift = 0
+      var bestTotal = 0.0
+      var baselineTotal = 0.0
+      val stations = 14
+      for (shift in -searchPx..searchPx) {
+        var sum = 0.0
+        for (k in 0 until stations) {
+          val u = 0.14 + 0.72 * (k.toDouble() / (stations - 1))
+          val px = (ax + (bx - ax) * u + nx * shift).toInt()
+          val py = (ay + (by - ay) * u + ny * shift).toInt()
+          if (px !in 1 until width - 1 || py !in 1 until height - 1) continue
+          sum += fusedGrad[py * width + px]
+        }
+        val avg = sum / stations
+        if (shift == 0) baselineTotal = avg
+        val weighted = avg * (1.0 - 0.12 * abs(shift).toDouble() / searchPx)
+        if (weighted > bestTotal) {
+          bestTotal = weighted
+          bestShift = shift
+        }
+      }
+
+      if (bestTotal < 0.24 || bestTotal <= baselineTotal + 0.025) {
+        return Triple(a, b, false)
+      }
+      val dxNorm = (nx * bestShift / (width - 1).coerceAtLeast(1)).toFloat()
+      val dyNorm = (ny * bestShift / (height - 1).coerceAtLeast(1)).toFloat()
+      return Triple(
+        NormPoint((a.x + dxNorm).coerceIn(0.004f, 0.996f), (a.y + dyNorm).coerceIn(0.004f, 0.996f)),
+        NormPoint((b.x + dxNorm).coerceIn(0.004f, 0.996f), (b.y + dyNorm).coerceIn(0.004f, 0.996f)),
+        true,
+      )
+    }
+  }
+
+  /**
+   * Precomputes an [EdgeSnapMap] from a loaded crop bitmap using OpenCV median-denoised
+   * luminance Sobel + 3-channel LAB abrupt color-transition gradients.
+   */
+  fun buildEdgeSnapMap(bitmap: Bitmap): EdgeSnapMap? {
+    if (!ensureOpenCv()) return null
+    val safeBmp = ensureArgb8888(bitmap)
+    val maxSide = 480.0
+    val scale = maxSide / max(safeBmp.width, safeBmp.height).coerceAtLeast(1)
+    val w = (safeBmp.width * scale).toInt().coerceAtLeast(48)
+    val h = (safeBmp.height * scale).toInt().coerceAtLeast(48)
+    val scaled = if (scale < 0.99) Bitmap.createScaledBitmap(safeBmp, w, h, true) else safeBmp
+    val rgba = Mat(); val rgb = Mat(); val lab = Mat(); val gray = Mat()
+    val median = Mat(); val denoised = Mat(); val fused = Mat()
+    val gx = Mat(); val gy = Mat(); val gxA = Mat(); val gyA = Mat()
+    return try {
+      Utils.bitmapToMat(scaled, rgba)
+      Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+      Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
+      Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+      Imgproc.medianBlur(gray, median, 5)
+      Imgproc.GaussianBlur(median, denoised, Size(3.0, 3.0), 0.0)
+      buildFusedGradientMap(denoised, lab, fused)
+
+      Imgproc.Sobel(denoised, gx, CvType.CV_32F, 1, 0, 3)
+      Imgproc.Sobel(denoised, gy, CvType.CV_32F, 0, 1, 3)
+      Core.absdiff(gx, Scalar(0.0), gxA)
+      Core.absdiff(gy, Scalar(0.0), gyA)
+      val maxGx = Core.minMaxLoc(gxA).maxVal.coerceAtLeast(30.0) * 0.45
+      val maxGy = Core.minMaxLoc(gyA).maxVal.coerceAtLeast(30.0) * 0.45
+      gxA.convertTo(gxA, CvType.CV_32F, 1.0 / maxGx, 0.0)
+      gyA.convertTo(gyA, CvType.CV_32F, 1.0 / maxGy, 0.0)
+      Core.min(gxA, Scalar(1.0), gxA)
+      Core.min(gyA, Scalar(1.0), gyA)
+
+      EdgeSnapMap(
+        width = w,
+        height = h,
+        fusedGrad = FloatArray(w * h).also { fused.get(0, 0, it) },
+        gxAbs = FloatArray(w * h).also { gxA.get(0, 0, it) },
+        gyAbs = FloatArray(w * h).also { gyA.get(0, 0, it) },
+      )
+    } catch (_: Throwable) {
+      null
+    } finally {
+      rgba.release(); rgb.release(); lab.release(); gray.release()
+      median.release(); denoised.release(); fused.release()
+      gx.release(); gy.release(); gxA.release(); gyA.release()
+      if (scaled !== safeBmp) scaled.recycle()
+      if (safeBmp !== bitmap) safeBmp.recycle()
+    }
+  }
+
+  /**
    * Returns a confident [DocumentQuad] for the image, or null if no clear paper/card border was detected.
    */
   fun detectQuadOrNull(
@@ -125,7 +291,8 @@ object DocumentEdgeDetector {
   }
 
   private fun detectWithOpenCv(bitmap: Bitmap, mode: DetectionMode): DetectionResult? {
-    val maxSide = 760.0
+    // High-precision still-photo analysis: take all the time needed for sharpest border lock
+    val maxSide = 1280.0
     val scale = maxSide / max(bitmap.width, bitmap.height).coerceAtLeast(1)
     val w = (bitmap.width * scale).toInt().coerceAtLeast(64)
     val h = (bitmap.height * scale).toInt().coerceAtLeast(64)
@@ -133,6 +300,7 @@ object DocumentEdgeDetector {
 
     val rgba = Mat()
     val rgb = Mat()
+    val rgbSmooth = Mat()
     val lab = Mat()
     val hsv = Mat()
     val gray = Mat()
@@ -143,17 +311,21 @@ object DocumentEdgeDetector {
     try {
       Utils.bitmapToMat(scaled, rgba)
       Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-      Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-      Imgproc.cvtColor(rgb, hsv, Imgproc.COLOR_RGB2HSV)
-      Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+      // Edge-preserving bilateral filter suppresses wood grain/cloth weave/halftones while keeping card & paper borders razor sharp!
+      Imgproc.bilateralFilter(rgb, rgbSmooth, 9, 42.0, 42.0)
+      Imgproc.cvtColor(rgbSmooth, lab, Imgproc.COLOR_RGB2Lab)
+      Imgproc.cvtColor(rgbSmooth, hsv, Imgproc.COLOR_RGB2HSV)
+      Imgproc.cvtColor(rgbSmooth, gray, Imgproc.COLOR_RGB2GRAY)
 
-      // Median blur suppresses printed text, halftones, and cloth weave while keeping paper edges razor sharp!
+      // Median blur suppresses printed text inside the sheet without softening straight outer boundaries
       Imgproc.medianBlur(gray, median, 5)
       Imgproc.GaussianBlur(median, denoised, Size(3.0, 3.0), 0.0)
       median.release()
-      buildNormalizedGradientMap(denoised, gradMag)
 
-      // Extract raw byte arrays once for ultra-fast perimeter edge scoring in Kotlin
+      // Fuse luminance Sobel with 3-channel LAB color gradient so abrupt background color shifts register strongly
+      buildFusedGradientMap(denoised, lab, gradMag)
+
+      // Extract raw byte arrays once for ultra-fast perimeter edge scoring & paper-color modeling in Kotlin
       val gradData = FloatArray(w * h)
       gradMag.get(0, 0, gradData)
       val labData = ByteArray(w * h * 3)
@@ -329,22 +501,82 @@ object DocumentEdgeDetector {
             candidates.add(it)
           }
         }
+
+        // Strategy 8: Whole-paper interior LAB color similarity region (immune to cluttered outer borders!)
+        val paperLab = estimatePaperLabColor(labData, w, h, mode)
+        val paperColorMask = buildPaperColorRegionMask(labData, paperLab, w, h, kLarge, kMed)
+        try {
+          collectCandidates(
+            binary = paperColorMask,
+            gradData = gradData,
+            labData = labData,
+            w = w, h = h,
+            imageArea = imageArea,
+            minAreaRatio = minAreaRatio,
+            mode = mode,
+            strategy = "paper_color_region",
+            candidates = candidates,
+          )
+        } finally {
+          paperColorMask.release()
+        }
+
+        // Strategy 9: Radial abrupt color-discontinuity detector (whole-paper color vs sudden background change!)
+        val radialQuad = detectQuadByAbruptColorTransition(labData, gradData, paperLab, w, h, mode)
+        if (radialQuad != null && isValidConvexQuad(radialQuad)) {
+          scoreQuad(radialQuad, gradData, labData, w, h, mode, "abrupt_color_step")?.let {
+            candidates.add(it)
+          }
+        }
+
+        // Strategies 10 & 11 (ID Card specialized): isolate colored/photo cards from surrounding objects via abrupt background color change!
+        if (mode == DetectionMode.ID_CARD) {
+          val bgClusters = samplePerimeterBackgroundClusters(labData, w, h)
+          val ringDiffMask = buildBackgroundRingColorDiffMask(labData, bgClusters, w, h, kLarge, kMed)
+          try {
+            collectCandidates(
+              binary = ringDiffMask,
+              gradData = gradData,
+              labData = labData,
+              w = w, h = h,
+              imageArea = imageArea,
+              minAreaRatio = minAreaRatio,
+              mode = mode,
+              strategy = "id_bg_ring_diff",
+              candidates = candidates,
+            )
+          } finally {
+            ringDiffMask.release()
+          }
+
+          val inwardQuad = detectIdCardByInwardColorJump(labData, gradData, bgClusters, w, h)
+          if (inwardQuad != null && isValidConvexQuad(inwardQuad)) {
+            scoreQuad(inwardQuad, gradData, labData, w, h, mode, "id_inward_color_jump")?.let {
+              candidates.add(it)
+            }
+          }
+        }
       } finally {
         kLarge.release(); kMed.release(); kSmall.release(); kTiny.release()
       }
 
       val best = candidates.maxByOrNull { it.score } ?: return null
       // Minimum quality gate so we never lie with a junk rectangle on blank walls
-      val minScore = if (mode == DetectionMode.ID_CARD) 0.35 else 0.36
-      if (best.score < minScore || best.edgeSupport < 0.13 || !isValidConvexQuad(best.quad)) {
+      val minScore = if (mode == DetectionMode.ID_CARD) 0.34 else 0.36
+      if (best.score < minScore || best.edgeSupport < 0.12 || !isValidConvexQuad(best.quad)) {
         Log.d(TAG, "No confident quad (best=${best.strategy}, score=${best.score}, edge=${best.edgeSupport})")
         return null
       }
 
-      // 2-pass coarse-to-fine corner snapping along real Sobel gradient ridges
+      // 5-pass coarse-to-fine corner snapping along real fused luminance + abrupt color gradient ridges
       var finalQuad = best.quad
       var currentSupport = best.edgeSupport
-      for (searchFrac in doubleArrayOf(0.055, 0.022)) {
+      val passes = if (mode == DetectionMode.ID_CARD) {
+        doubleArrayOf(0.080, 0.045, 0.024, 0.012, 0.006)
+      } else {
+        doubleArrayOf(0.070, 0.036, 0.018, 0.008)
+      }
+      for (searchFrac in passes) {
         val refined = refineQuadWithGradients(finalQuad, gradData, w, h, searchFrac)
         if (refined != null && isValidConvexQuad(refined)) {
           val refScore = scoreQuad(refined, gradData, labData, w, h, mode, best.strategy)
@@ -355,11 +587,29 @@ object DocumentEdgeDetector {
         }
       }
 
+      // Extra ID Card post-capture correction pass: verify each side snaps to the abrupt color-difference transition
+      if (mode == DetectionMode.ID_CARD) {
+        val colorSnapped = refineIdCardQuadByColorJump(finalQuad, labData, gradData, w, h)
+        if (colorSnapped != null && isValidConvexQuad(colorSnapped)) {
+          val snapScore = scoreQuad(colorSnapped, gradData, labData, w, h, mode, "${best.strategy}+id_color_refine")
+          if (snapScore != null && snapScore.score >= best.score - 0.02) {
+            finalQuad = colorSnapped
+          }
+        }
+        val finalPolish = refineQuadWithGradients(finalQuad, gradData, w, h, 0.010)
+        if (finalPolish != null && isValidConvexQuad(finalPolish)) {
+          val pScore = scoreQuad(finalPolish, gradData, labData, w, h, mode, "${best.strategy}+id_final")
+          if (pScore != null && pScore.edgeSupport >= currentSupport - 0.01) {
+            finalQuad = finalPolish
+          }
+        }
+      }
+
       val confidence = ((best.score - 0.20) / 0.70).toFloat().coerceIn(0.1f, 0.99f)
       Log.d(TAG, "Detected ${mode.name} via ${best.strategy} score=${"%.3f".format(best.score)} edge=${"%.3f".format(best.edgeSupport)}")
       return DetectionResult(orderCornersAroundCentroid(finalQuad.asList()), confidence, best.strategy)
     } finally {
-      rgba.release(); rgb.release(); lab.release(); hsv.release()
+      rgba.release(); rgb.release(); rgbSmooth.release(); lab.release(); hsv.release()
       gray.release(); denoised.release(); gradMag.release()
       if (scaled !== bitmap) scaled.recycle()
     }
@@ -461,13 +711,679 @@ object DocumentEdgeDetector {
       Core.magnitude(gx, gy, mag)
       // Slightly thicken peaks so minor corner rounding / aliasing still matches edge scoring
       Imgproc.dilate(mag, mag, kDilate)
-      // Robust normalization (cap at 95th percentile-like scale using max*0.55 so glare spikes don't wash out real edges)
+      // Robust normalization (cap at max*0.50 so glare spikes don't wash out real edges)
       val mm = Core.minMaxLoc(mag)
       val scale = (mm.maxVal * 0.50).coerceAtLeast(35.0)
       mag.convertTo(out, CvType.CV_32F, 1.0 / scale, 0.0)
       Core.min(out, Scalar(1.0), out)
     } finally {
       gx.release(); gy.release(); mag.release(); kDilate.release()
+    }
+  }
+
+  /**
+   * Fuses luminance Sobel gradient with 3-channel LAB chroma/color gradient so an abrupt change
+   * in hue (e.g. off-white paper against warm wood or colored ID card on same-brightness gray desk)
+   * forms a crisp continuous border ridge.
+   */
+  private fun buildFusedGradientMap(gray: Mat, lab: Mat, out: Mat) {
+    val grayGrad = Mat()
+    val colorSum = Mat.zeros(lab.size(), CvType.CV_32F)
+    val channels = ArrayList<Mat>(3)
+    val chSmooth = Mat()
+    val gx = Mat()
+    val gy = Mat()
+    val mag = Mat()
+    val kDilate = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+    try {
+      buildNormalizedGradientMap(gray, grayGrad)
+      Core.split(lab, channels)
+      val weights = doubleArrayOf(0.85, 1.55, 1.55)
+      for (i in 0 until min(3, channels.size)) {
+        Imgproc.medianBlur(channels[i], chSmooth, 5)
+        Imgproc.Sobel(chSmooth, gx, CvType.CV_32F, 1, 0, 3)
+        Imgproc.Sobel(chSmooth, gy, CvType.CV_32F, 0, 1, 3)
+        Core.magnitude(gx, gy, mag)
+        val mm = Core.minMaxLoc(mag)
+        val scale = (mm.maxVal * 0.45).coerceAtLeast(24.0)
+        mag.convertTo(mag, CvType.CV_32F, weights[i] / scale, 0.0)
+        Core.min(mag, Scalar(1.0), mag)
+        Core.max(colorSum, mag, colorSum)
+      }
+      Imgproc.dilate(colorSum, colorSum, kDilate)
+      Core.max(grayGrad, colorSum, out)
+      Core.min(out, Scalar(1.0), out)
+    } finally {
+      channels.forEach { it.release() }
+      grayGrad.release(); colorSum.release(); chSmooth.release()
+      gx.release(); gy.release(); mag.release(); kDilate.release()
+    }
+  }
+
+  private data class PaperColorModel(
+    val l: Double,
+    val a: Double,
+    val b: Double,
+    val spread: Double,
+  )
+
+  /**
+   * Estimates the dominant color of the paper/card sheet as a whole from its interior region.
+   * For documents, trims darker ink/text pixels using the upper-luminance cluster (55th..92nd percentile)
+   * so dense text or stamps never pull the paper color away from the sheet surface.
+   */
+  private fun estimatePaperLabColor(
+    labData: ByteArray,
+    w: Int,
+    h: Int,
+    mode: DetectionMode,
+  ): PaperColorModel {
+    val x0 = (w * 0.34).toInt().coerceIn(0, w - 1)
+    val x1 = (w * 0.66).toInt().coerceIn(x0 + 1, w)
+    val y0 = (h * 0.34).toInt().coerceIn(0, h - 1)
+    val y1 = (h * 0.66).toInt().coerceIn(y0 + 1, h)
+    val step = max(1, min(w, h) / 48)
+
+    data class Pix(val l: Int, val a: Int, val b: Int)
+    val samples = ArrayList<Pix>()
+    var y = y0
+    while (y < y1) {
+      var x = x0
+      while (x < x1) {
+        val idx = (y * w + x) * 3
+        samples.add(
+          Pix(
+            labData[idx].toInt() and 0xFF,
+            labData[idx + 1].toInt() and 0xFF,
+            labData[idx + 2].toInt() and 0xFF,
+          )
+        )
+        x += step
+      }
+      y += step
+    }
+    if (samples.isEmpty()) return PaperColorModel(225.0, 128.0, 128.0, 16.0)
+
+    val chosen = if (mode == DetectionMode.DOCUMENT) {
+      val byL = samples.sortedBy { it.l }
+      val lo = (byL.size * 0.55).toInt().coerceIn(0, byL.lastIndex)
+      val hi = (byL.size * 0.94).toInt().coerceIn(lo + 1, byL.size)
+      byL.subList(lo, hi)
+    } else {
+      // For colored/mixed ID cards: take the tight central cluster around median L, a, b
+      samples
+    }
+
+    val ls = chosen.map { it.l }.sorted()
+    val aList = chosen.map { it.a }.sorted()
+    val bList = chosen.map { it.b }.sorted()
+    val medL = ls[ls.size / 2].toDouble()
+    val medA = aList[aList.size / 2].toDouble()
+    val medB = bList[bList.size / 2].toDouble()
+
+    // Robust MAD-like distance spread inside the sheet so smooth vs textured paper auto-tunes threshold
+    val dists = samples.map { p ->
+      val dl = p.l - medL
+      val da = (p.a - medA) * 1.6
+      val db = (p.b - medB) * 1.6
+      sqrt(dl * dl + da * da + db * db)
+    }.sorted()
+    val p50 = dists.getOrElse(dists.size / 2) { 10.0 }
+    val p75 = dists.getOrElse((dists.size * 0.75).toInt()) { p50 + 6.0 }
+    val spread = max(8.0, min(32.0, p75 * 1.25))
+    return PaperColorModel(medL, medA, medB, spread)
+  }
+
+  /**
+   * Builds a binary mask of pixels whose LAB color closely matches the whole-paper interior color.
+   * Abrupt color shifts to the desk/background drop sharply outside the paper tolerance band.
+   */
+  private fun buildPaperColorRegionMask(
+    labData: ByteArray,
+    paper: PaperColorModel,
+    w: Int,
+    h: Int,
+    kLarge: Mat,
+    kMed: Mat,
+  ): Mat {
+    val distBytes = ByteArray(w * h)
+    for (i in 0 until w * h) {
+      val idx = i * 3
+      val dl = (labData[idx].toInt() and 0xFF) - paper.l
+      val da = ((labData[idx + 1].toInt() and 0xFF) - paper.a) * 1.65
+      val db = ((labData[idx + 2].toInt() and 0xFF) - paper.b) * 1.65
+      val d = sqrt(dl * dl + da * da + db * db)
+      distBytes[i] = d.coerceIn(0.0, 255.0).toInt().toByte()
+    }
+
+    val distMat = Mat(h, w, CvType.CV_8UC1)
+    val mask = Mat()
+    val otsuDist = Mat()
+    try {
+      distMat.put(0, 0, distBytes)
+      Imgproc.GaussianBlur(distMat, distMat, Size(5.0, 5.0), 0.0)
+      val adaptiveThresh = (paper.spread * 2.15).coerceIn(18.0, 58.0)
+      // Combine interior spread threshold with inverted Otsu distance threshold
+      Imgproc.threshold(distMat, mask, adaptiveThresh, 255.0, Imgproc.THRESH_BINARY_INV)
+      val otsuVal = Imgproc.threshold(distMat, otsuDist, 0.0, 255.0, Imgproc.THRESH_BINARY_INV or Imgproc.THRESH_OTSU)
+      // Keep the tighter mask when Otsu separates background cleanly
+      if (otsuVal in 16.0..68.0) {
+        Core.bitwise_and(mask, otsuDist, mask)
+      }
+      // Close over printed text/tables inside the paper, then open away tiny desk specks
+      Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, kLarge)
+      Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, kMed)
+      return mask
+    } finally {
+      distMat.release()
+      otsuDist.release()
+    }
+  }
+
+  /**
+   * Additional layer: casts 64 radial rays outward from the interior paper center and detects
+   * the first sustained abrupt LAB color jump relative to the whole-paper color (ignoring narrow
+   * 1-3px ink lines or printed borders). Fits a convex 4-corner quad from the boundary points.
+   */
+  private fun detectQuadByAbruptColorTransition(
+    labData: ByteArray,
+    gradData: FloatArray,
+    paper: PaperColorModel,
+    w: Int,
+    h: Int,
+    mode: DetectionMode,
+  ): DocumentQuad? {
+    val cx = w * 0.5
+    val cy = h * 0.5
+    val maxR = hypot(cx, cy)
+    val numRays = 96
+    val startR = min(w, h) * 0.12
+    val stepPx = max(1.5, min(w, h) / 280.0)
+    val sustainCount = 3 // Must stay abruptly different for 3 consecutive steps to skip printed text!
+    val colorJumpThresh = max(24.0, min(58.0, paper.spread * 2.25))
+    val gradConfirmThresh = if (mode == DetectionMode.ID_CARD) 0.14f else 0.16f
+
+    val hitPoints = ArrayList<Point>(numRays)
+    for (rIdx in 0 until numRays) {
+      val angle = (2.0 * Math.PI * rIdx) / numRays
+      val dx = cos(angle)
+      val dy = sin(angle)
+      var consecutiveOut = 0
+      var firstOutX = -1.0
+      var firstOutY = -1.0
+      var r = startR
+      while (r < maxR) {
+        val px = (cx + dx * r).toInt()
+        val py = (cy + dy * r).toInt()
+        if (px !in 2 until w - 2 || py !in 2 until h - 2) break
+        val idx = (py * w + px) * 3
+        val dl = (labData[idx].toInt() and 0xFF) - paper.l
+        val da = ((labData[idx + 1].toInt() and 0xFF) - paper.a) * 1.65
+        val db = ((labData[idx + 2].toInt() and 0xFF) - paper.b) * 1.65
+        val deltaE = sqrt(dl * dl + da * da + db * db)
+        if (deltaE > colorJumpThresh) {
+          if (consecutiveOut == 0) {
+            firstOutX = px.toDouble()
+            firstOutY = py.toDouble()
+          }
+          consecutiveOut++
+          if (consecutiveOut >= sustainCount) {
+            // Confirm edge ridge nearby or strong sustained color jump
+            val fx = firstOutX.toInt().coerceIn(1, w - 2)
+            val fy = firstOutY.toInt().coerceIn(1, h - 2)
+            var peakGrad = 0f
+            for (oy in -2..2) {
+              for (ox in -2..2) {
+                val gx = (fx + ox).coerceIn(0, w - 1)
+                val gy = (fy + oy).coerceIn(0, h - 1)
+                val g = gradData[gy * w + gx]
+                if (g > peakGrad) peakGrad = g
+              }
+            }
+            if (peakGrad >= gradConfirmThresh || deltaE > colorJumpThresh * 1.45) {
+              hitPoints.add(Point(firstOutX, firstOutY))
+            }
+            break
+          }
+        } else {
+          consecutiveOut = 0
+        }
+        r += stepPx
+      }
+    }
+    if (hitPoints.size < 16) return null
+
+    // Convert boundary ring to convex hull then extract best 4-corner quad
+    val matPts = MatOfPoint(*hitPoints.toTypedArray())
+    val hullIdx = MatOfInt()
+    return try {
+      Imgproc.convexHull(matPts, hullIdx)
+      val hullPts = hullIdx.toArray().map { hitPoints[it] }.toTypedArray()
+      if (hullPts.size < 4) return null
+      val hull2f = MatOfPoint2f(*hullPts)
+      val peri = Imgproc.arcLength(hull2f, true)
+      var quadPts: Array<Point>? = null
+      try {
+        for (eps in doubleArrayOf(0.02, 0.035, 0.05, 0.075, 0.10)) {
+          val approx = MatOfPoint2f()
+          Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
+          val arr = approx.toArray()
+          approx.release()
+          if (arr.size == 4) {
+            quadPts = arr
+            break
+          } else if (arr.size in 5..12 && quadPts == null) {
+            quadPts = extractQuadFromPolygonByLineIntersection(arr)
+          }
+        }
+      } finally {
+        hull2f.release()
+      }
+      val finalPts = quadPts ?: return null
+      val norm = finalPts.map {
+        NormPoint(
+          (it.x / (w - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+          (it.y / (h - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+        )
+      }
+      orderCornersAroundCentroid(norm)
+    } catch (_: Throwable) {
+      null
+    } finally {
+      matPts.release()
+      hullIdx.release()
+    }
+  }
+
+  /**
+   * Samples dominant surrounding background LAB colors from the 4 outer border strips
+   * (top, bottom, left, right) so multi-tone desks, shadows, or hands on one side don't break isolation.
+   */
+  private fun samplePerimeterBackgroundClusters(
+    labData: ByteArray,
+    w: Int,
+    h: Int,
+  ): List<PaperColorModel> {
+    val band = max(4, min(w, h) / 20)
+    val step = max(1, min(w, h) / 48)
+    val clusters = ArrayList<PaperColorModel>(4)
+
+    fun buildStripModel(xStart: Int, xEnd: Int, yStart: Int, yEnd: Int) {
+      val ls = ArrayList<Int>()
+      val aList = ArrayList<Int>()
+      val bList = ArrayList<Int>()
+      var y = yStart.coerceIn(0, h - 1)
+      val yMax = yEnd.coerceIn(y + 1, h)
+      val xMin = xStart.coerceIn(0, w - 1)
+      val xMax = xEnd.coerceIn(xMin + 1, w)
+      while (y < yMax) {
+        var x = xMin
+        while (x < xMax) {
+          val idx = (y * w + x) * 3
+          ls.add(labData[idx].toInt() and 0xFF)
+          aList.add(labData[idx + 1].toInt() and 0xFF)
+          bList.add(labData[idx + 2].toInt() and 0xFF)
+          x += step
+        }
+        y += step
+      }
+      if (ls.isEmpty()) return
+      ls.sort(); aList.sort(); bList.sort()
+      val medL = ls[ls.size / 2].toDouble()
+      val medA = aList[aList.size / 2].toDouble()
+      val medB = bList[bList.size / 2].toDouble()
+      clusters.add(PaperColorModel(medL, medA, medB, 14.0))
+    }
+
+    buildStripModel(0, w, 0, band)                 // Top border
+    buildStripModel(0, w, h - band, h)             // Bottom border
+    buildStripModel(0, band, band, h - band)       // Left border
+    buildStripModel(w - band, w, band, h - band)   // Right border
+    return if (clusters.isNotEmpty()) clusters else listOf(PaperColorModel(128.0, 128.0, 128.0, 16.0))
+  }
+
+  /**
+   * Computes minimum perceptual LAB ΔE distance from a pixel to any surrounding background strip color.
+   * Weights chroma (a, b) strongly (1.8x) to separate colored ID cards from similar-brightness desks.
+   */
+  private fun minDistanceToBackground(
+    l: Double,
+    a: Double,
+    b: Double,
+    bgClusters: List<PaperColorModel>,
+  ): Double {
+    var best = Double.MAX_VALUE
+    for (c in bgClusters) {
+      val dl = l - c.l
+      val da = (a - c.a) * 1.80
+      val db = (b - c.b) * 1.80
+      val d = sqrt(dl * dl + da * da + db * db)
+      if (d < best) best = d
+    }
+    return best
+  }
+
+  /**
+   * Strategy 10 (ID Card specialized): masks out the surrounding background ring colors so
+   * multi-colored, photo-heavy, or patterned ID cards stand out as a clean isolated island.
+   */
+  private fun buildBackgroundRingColorDiffMask(
+    labData: ByteArray,
+    bgClusters: List<PaperColorModel>,
+    w: Int,
+    h: Int,
+    kLarge: Mat,
+    kMed: Mat,
+  ): Mat {
+    val distBytes = ByteArray(w * h)
+    for (i in 0 until w * h) {
+      val idx = i * 3
+      val l = (labData[idx].toInt() and 0xFF).toDouble()
+      val a = (labData[idx + 1].toInt() and 0xFF).toDouble()
+      val b = (labData[idx + 2].toInt() and 0xFF).toDouble()
+      val d = minDistanceToBackground(l, a, b, bgClusters)
+      distBytes[i] = d.coerceIn(0.0, 255.0).toInt().toByte()
+    }
+    val distMat = Mat(h, w, CvType.CV_8UC1)
+    val mask = Mat()
+    try {
+      distMat.put(0, 0, distBytes)
+      Imgproc.GaussianBlur(distMat, distMat, Size(5.0, 5.0), 0.0)
+      Imgproc.threshold(distMat, mask, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
+      Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, kLarge)
+      Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, kMed)
+      return mask
+    } finally {
+      distMat.release()
+    }
+  }
+
+  /**
+   * Strategy 11 (ID Card specialized): casts 72 rays INWARD from the image edges toward the center
+   * to find the first sustained abrupt color jump entering the card from the surrounding background.
+   * Works even when the card interior contains photos, portraits, barcodes, or holograms.
+   */
+  private fun detectIdCardByInwardColorJump(
+    labData: ByteArray,
+    gradData: FloatArray,
+    bgClusters: List<PaperColorModel>,
+    w: Int,
+    h: Int,
+  ): DocumentQuad? {
+    val cx = w * 0.5
+    val cy = h * 0.5
+    val numRays = 96
+    val stepPx = max(1.5, min(w, h) / 280.0)
+    val sustainCount = 3
+    val minJumpThresh = 22.0
+    val hitPoints = ArrayList<Point>(numRays)
+
+    for (rIdx in 0 until numRays) {
+      val angle = (2.0 * Math.PI * rIdx) / numRays
+      val dx = cos(angle)
+      val dy = sin(angle)
+
+      // Compute starting point on outer border along ray from center
+      val tX = if (abs(dx) > 1e-4) (if (dx > 0) (w - 3 - cx) / dx else (2 - cx) / dx) else Double.MAX_VALUE
+      val tY = if (abs(dy) > 1e-4) (if (dy > 0) (h - 3 - cy) / dy else (2 - cy) / dy) else Double.MAX_VALUE
+      val maxT = min(tX, tY).coerceAtLeast(10.0)
+      val minT = min(w, h) * 0.10
+
+      // Seed local ray background from the outer 6 pixels of this specific ray (adapts to shadows/desk grain!)
+      var sumL = 0.0; var sumA = 0.0; var sumB = 0.0; var sc = 0
+      for (s in 0..5) {
+        val t = (maxT - s * stepPx).coerceAtLeast(minT)
+        val px = (cx + dx * t).toInt().coerceIn(0, w - 1)
+        val py = (cy + dy * t).toInt().coerceIn(0, h - 1)
+        val idx = (py * w + px) * 3
+        sumL += (labData[idx].toInt() and 0xFF)
+        sumA += (labData[idx + 1].toInt() and 0xFF)
+        sumB += (labData[idx + 2].toInt() and 0xFF)
+        sc++
+      }
+      val localL = sumL / sc; val localA = sumA / sc; val localB = sumB / sc
+
+      var consecutiveIn = 0
+      var firstInX = -1.0
+      var firstInY = -1.0
+      var t = maxT - 6 * stepPx
+      while (t > minT) {
+        val px = (cx + dx * t).toInt()
+        val py = (cy + dy * t).toInt()
+        if (px !in 2 until w - 2 || py !in 2 until h - 2) {
+          t -= stepPx
+          continue
+        }
+        val idx = (py * w + px) * 3
+        val l = (labData[idx].toInt() and 0xFF).toDouble()
+        val a = (labData[idx + 1].toInt() and 0xFF).toDouble()
+        val b = (labData[idx + 2].toInt() and 0xFF).toDouble()
+
+        val dl = l - localL
+        val da = (a - localA) * 1.80
+        val db = (b - localB) * 1.80
+        val localDelta = sqrt(dl * dl + da * da + db * db)
+        val globalDelta = minDistanceToBackground(l, a, b, bgClusters)
+
+        if (localDelta > minJumpThresh && globalDelta > minJumpThresh * 0.78) {
+          if (consecutiveIn == 0) {
+            firstInX = px.toDouble()
+            firstInY = py.toDouble()
+          }
+          consecutiveIn++
+          if (consecutiveIn >= sustainCount) {
+            val fx = firstInX.toInt().coerceIn(1, w - 2)
+            val fy = firstInY.toInt().coerceIn(1, h - 2)
+            var peakGrad = 0f
+            for (oy in -2..2) {
+              for (ox in -2..2) {
+                val g = gradData[(fy + oy).coerceIn(0, h - 1) * w + (fx + ox).coerceIn(0, w - 1)]
+                if (g > peakGrad) peakGrad = g
+              }
+            }
+            if (peakGrad >= 0.12f || localDelta > minJumpThresh * 1.65) {
+              hitPoints.add(Point(firstInX, firstInY))
+            }
+            break
+          }
+        } else {
+          consecutiveIn = 0
+        }
+        t -= stepPx
+      }
+    }
+    if (hitPoints.size < 16) return null
+
+    val matPts = MatOfPoint(*hitPoints.toTypedArray())
+    val hullIdx = MatOfInt()
+    return try {
+      Imgproc.convexHull(matPts, hullIdx)
+      val hullPts = hullIdx.toArray().map { hitPoints[it] }.toTypedArray()
+      if (hullPts.size < 4) return null
+      val hull2f = MatOfPoint2f(*hullPts)
+      val peri = Imgproc.arcLength(hull2f, true)
+      var quadPts: Array<Point>? = null
+      try {
+        for (eps in doubleArrayOf(0.02, 0.035, 0.05, 0.075, 0.10)) {
+          val approx = MatOfPoint2f()
+          Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
+          val arr = approx.toArray()
+          approx.release()
+          if (arr.size == 4) {
+            quadPts = arr
+            break
+          } else if (arr.size in 5..12 && quadPts == null) {
+            quadPts = extractQuadFromPolygonByLineIntersection(arr)
+          }
+        }
+      } finally {
+        hull2f.release()
+      }
+      val finalPts = quadPts ?: return null
+      val norm = finalPts.map {
+        NormPoint(
+          (it.x / (w - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+          (it.y / (h - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+        )
+      }
+      orderCornersAroundCentroid(norm)
+    } catch (_: Throwable) {
+      null
+    } finally {
+      matPts.release()
+      hullIdx.release()
+    }
+  }
+
+  /**
+   * Extra post-capture ID Card edge refinement pass: scans perpendicular to each side
+   * across a narrow band and locates the sharpest abrupt LAB color jump (combining color ΔE
+   * discontinuity with fused gradient peak) before fitting straight Huber lines and re-intersecting.
+   */
+  private fun refineIdCardQuadByColorJump(
+    quad: DocumentQuad,
+    labData: ByteArray,
+    gradData: FloatArray,
+    w: Int,
+    h: Int,
+  ): DocumentQuad? {
+    val pts = quad.asList().map { Point((it.x * (w - 1)).toDouble(), (it.y * (h - 1)).toDouble()) }
+    val searchPx = max(6, (min(w, h) * 0.038).toInt())
+    val stepBand = max(3, min(w, h) / 110)
+    val fittedLines = ArrayList<EdgeSegment>(4)
+    val cx = pts.map { it.x }.average()
+    val cy = pts.map { it.y }.average()
+
+    for (s in 0 until 4) {
+      val a = pts[s]
+      val b = pts[(s + 1) % 4]
+      val edgeLen = hypot(b.x - a.x, b.y - a.y)
+      if (edgeLen < 16.0) return null
+      val tx = (b.x - a.x) / edgeLen
+      val ty = (b.y - a.y) / edgeLen
+      // Choose normal pointing inward toward centroid
+      var nx = -ty
+      var ny = tx
+      val mx = (a.x + b.x) * 0.5
+      val my = (a.y + b.y) * 0.5
+      if ((cx - mx) * nx + (cy - my) * ny < 0) {
+        nx = -nx; ny = -ny
+      }
+
+      val peaks = mutableListOf<Point>()
+      val stations = 32
+      for (k in 0 until stations) {
+        val u = 0.12 + 0.76 * (k.toDouble() / (stations - 1))
+        val bx = a.x + (b.x - a.x) * u
+        val by = a.y + (b.y - a.y) * u
+
+        var bestScore = 10.0
+        var bestD = 0
+        var found = false
+        for (d in -searchPx..searchPx) {
+          val px = (bx + nx * d).toInt()
+          val py = (by + ny * d).toInt()
+          val inX = (bx + nx * (d + stepBand)).toInt()
+          val inY = (by + ny * (d + stepBand)).toInt()
+          val outX = (bx + nx * (d - stepBand)).toInt()
+          val outY = (by + ny * (d - stepBand)).toInt()
+          if (px !in 1 until w - 1 || py !in 1 until h - 1 ||
+            inX !in 0 until w || inY !in 0 until h ||
+            outX !in 0 until w || outY !in 0 until h
+          ) continue
+
+          val ii = (inY * w + inX) * 3
+          val oi = (outY * w + outX) * 3
+          val dl = (labData[ii].toInt() and 0xFF) - (labData[oi].toInt() and 0xFF)
+          val da = ((labData[ii + 1].toInt() and 0xFF) - (labData[oi + 1].toInt() and 0xFF)) * 1.80
+          val db = ((labData[ii + 2].toInt() and 0xFF) - (labData[oi + 2].toInt() and 0xFF)) * 1.80
+          val colorJump = sqrt(dl * dl + da * da + db * db)
+          val gVal = gradData[py * w + px]
+          val distPenalty = 1.0 - 0.16 * abs(d).toDouble() / searchPx
+          val combined = (colorJump + gVal * 42.0) * distPenalty
+          if (combined > bestScore) {
+            bestScore = combined
+            bestD = d
+            found = true
+          }
+        }
+        if (found) peaks.add(Point(bx + nx * bestD, by + ny * bestD))
+      }
+
+      if (peaks.size < 7) {
+        fittedLines.add(EdgeSegment(a, b, edgeLen, tx, ty))
+      } else {
+        val ptsMat = MatOfPoint2f(*peaks.toTypedArray())
+        val lineOut = Mat()
+        try {
+          Imgproc.fitLine(ptsMat, lineOut, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
+          val vx = lineOut.get(0, 0)[0]
+          val vy = lineOut.get(1, 0)[0]
+          val x0 = lineOut.get(2, 0)[0]
+          val y0 = lineOut.get(3, 0)[0]
+          fittedLines.add(EdgeSegment(Point(x0, y0), Point(x0 + vx * edgeLen, y0 + vy * edgeLen), edgeLen, vx, vy))
+        } catch (_: Throwable) {
+          fittedLines.add(EdgeSegment(a, b, edgeLen, tx, ty))
+        } finally {
+          ptsMat.release(); lineOut.release()
+        }
+      }
+    }
+
+    val corners = Array(4) { i ->
+      intersectLines(fittedLines[i], fittedLines[(i + 1) % 4]) ?: return null
+    }
+    val norm = corners.map {
+      NormPoint(
+        (it.x / (w - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+        (it.y / (h - 1).coerceAtLeast(1)).toFloat().coerceIn(0.005f, 0.995f),
+      )
+    }
+    return orderCornersAroundCentroid(norm)
+  }
+
+  /**
+   * Public post-capture ID card border refinement helper: runs the abrupt-color-transition
+   * correction pass on an existing quad against a high-resolution captured bitmap.
+   */
+  fun refineIdCardQuadOrKeep(bitmap: Bitmap, quad: DocumentQuad): DocumentQuad {
+    if (!ensureOpenCv() || !isValidConvexQuad(quad)) return quad
+    val safeBmp = ensureArgb8888(bitmap)
+    val maxSide = 1280.0
+    val scale = maxSide / max(safeBmp.width, safeBmp.height).coerceAtLeast(1)
+    val w = (safeBmp.width * scale).toInt().coerceAtLeast(64)
+    val h = (safeBmp.height * scale).toInt().coerceAtLeast(64)
+    val scaled = if (scale < 0.99) Bitmap.createScaledBitmap(safeBmp, w, h, true) else safeBmp
+    val rgba = Mat(); val rgb = Mat(); val rgbSmooth = Mat(); val lab = Mat(); val gray = Mat()
+    val median = Mat(); val denoised = Mat(); val gradMag = Mat()
+    return try {
+      Utils.bitmapToMat(scaled, rgba)
+      Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+      Imgproc.bilateralFilter(rgb, rgbSmooth, 9, 40.0, 40.0)
+      Imgproc.cvtColor(rgbSmooth, lab, Imgproc.COLOR_RGB2Lab)
+      Imgproc.cvtColor(rgbSmooth, gray, Imgproc.COLOR_RGB2GRAY)
+      Imgproc.medianBlur(gray, median, 5)
+      Imgproc.GaussianBlur(median, denoised, Size(3.0, 3.0), 0.0)
+      buildFusedGradientMap(denoised, lab, gradMag)
+      val gradData = FloatArray(w * h).also { gradMag.get(0, 0, it) }
+      val labData = ByteArray(w * h * 3).also { lab.get(0, 0, it) }
+      var refined = refineIdCardQuadByColorJump(quad, labData, gradData, w, h) ?: quad
+      for (frac in doubleArrayOf(0.028, 0.015, 0.008)) {
+        val nextPass = refineQuadWithGradients(refined, gradData, w, h, frac)
+        if (nextPass != null && isValidConvexQuad(nextPass)) {
+          val prevScore = scoreQuad(refined, gradData, labData, w, h, DetectionMode.ID_CARD, "prev")?.score ?: 0.0
+          val nextScore = scoreQuad(nextPass, gradData, labData, w, h, DetectionMode.ID_CARD, "next")?.score ?: 0.0
+          if (nextScore >= prevScore - 0.01) refined = nextPass
+        }
+      }
+      if (isValidConvexQuad(refined)) orderCornersAroundCentroid(refined.asList()) else quad
+    } catch (_: Throwable) {
+      quad
+    } finally {
+      rgba.release(); rgb.release(); rgbSmooth.release(); lab.release(); gray.release()
+      median.release(); denoised.release(); gradMag.release()
+      if (scaled !== safeBmp) scaled.recycle()
+      if (safeBmp !== bitmap) safeBmp.recycle()
     }
   }
 
@@ -516,7 +1432,7 @@ object DocumentEdgeDetector {
           ratio in minAreaRatio..0.955
         }
         .sortedByDescending { it.second }
-        .take(12)
+        .take(24)
 
       for ((contour, _) in topContours) {
         val hullIdx = MatOfInt()
@@ -538,8 +1454,8 @@ object DocumentEdgeDetector {
         val peri = Imgproc.arcLength(hull2f, true)
         val candidatePointArrays = mutableListOf<Pair<Array<Point>, Boolean>>()
 
-        // Try direct 4-point approxPolyDP first
-        for (eps in doubleArrayOf(0.015, 0.025, 0.035, 0.05, 0.07, 0.09)) {
+        // Try direct 4-point approxPolyDP across dense tolerance sweep
+        for (eps in doubleArrayOf(0.010, 0.016, 0.024, 0.032, 0.045, 0.06, 0.08, 0.10)) {
           val approx = MatOfPoint2f()
           Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
           val arr = approx.toArray()
@@ -547,7 +1463,7 @@ object DocumentEdgeDetector {
           if (arr.size == 4) {
             candidatePointArrays.add(arr to false)
             break
-          } else if (arr.size in 5..12 && candidatePointArrays.isEmpty()) {
+          } else if (arr.size in 5..14 && candidatePointArrays.isEmpty()) {
             // Rounded ID card corners or slight shadow notch -> merge collinear sides & intersect 4 longest lines!
             extractQuadFromPolygonByLineIntersection(arr)?.let {
               candidatePointArrays.add(it to false)
@@ -913,9 +1829,9 @@ object DocumentEdgeDetector {
       val ny = tx
 
       val peaks = mutableListOf<Point>()
-      val stations = 14
+      val stations = 28
       for (k in 0 until stations) {
-        val u = 0.16 + 0.68 * (k.toDouble() / (stations - 1))
+        val u = 0.14 + 0.72 * (k.toDouble() / (stations - 1))
         val bx = a.x + (b.x - a.x) * u
         val by = a.y + (b.y - a.y) * u
 
@@ -995,31 +1911,53 @@ object DocumentEdgeDetector {
   }
 
   /**
-   * Fast, rotation-aware live CameraX YUV_420_888 Y-plane detector.
-   * Returns normalized coordinates in **upright display orientation** (already rotated by [rotationDegrees]),
-   * or null when no confident border lock is present.
+   * Fast, rotation-aware live CameraX YUV_420_888 detector using BOTH luminance (Y) AND chroma (U, V)
+   * planes so whole-paper color vs. abrupt background color change works live inside the camera viewfinder!
    */
-  fun detectQuadFromLuma(
-    luma: ByteArray,
+  fun detectQuadFromYuv(
+    yPlane: ByteArray,
+    yRowStride: Int,
+    uPlane: ByteArray?,
+    uRowStride: Int,
+    uPixelStride: Int,
+    vPlane: ByteArray?,
+    vRowStride: Int,
+    vPixelStride: Int,
     width: Int,
     height: Int,
-    rowStride: Int,
     rotationDegrees: Int = 0,
     mode: DetectionMode = DetectionMode.DOCUMENT,
   ): DetectionResult? {
     if (!ensureOpenCv()) return null
     return try {
-      val maxSide = 320
+      val maxSide = 360
       val step = max(1, max(width, height) / maxSide)
       val sw = (width / step).coerceAtLeast(32)
       val sh = (height / step).coerceAtLeast(32)
+      val hasChroma = uPlane != null && vPlane != null && uPixelStride > 0 && vPixelStride > 0
+
       val grayBytes = ByteArray(sw * sh)
+      val yuvBytes = if (hasChroma) ByteArray(sw * sh * 3) else null
       for (y in 0 until sh) {
-        val srcRow = y * step * rowStride
+        val sy = y * step
+        val ySrcRow = sy * yRowStride
+        val uvSrcRow = (sy / 2) * uRowStride
+        val vSrcRow = (sy / 2) * vRowStride
         val dstRow = y * sw
         for (x in 0 until sw) {
-          val idx = srcRow + x * step
-          grayBytes[dstRow + x] = if (idx in luma.indices) luma[idx] else 0
+          val sx = x * step
+          val yIdx = ySrcRow + sx
+          val yVal = if (yIdx in yPlane.indices) yPlane[yIdx] else 0
+          grayBytes[dstRow + x] = yVal
+          if (yuvBytes != null && uPlane != null && vPlane != null) {
+            val uIdx = uvSrcRow + (sx / 2) * uPixelStride
+            val vIdx = vSrcRow + (sx / 2) * vPixelStride
+            val pIdx = (dstRow + x) * 3
+            yuvBytes[pIdx] = yVal
+            // OpenCV Lab-like ordering: L = Y, a ~ V, b ~ U
+            yuvBytes[pIdx + 1] = if (vIdx in vPlane.indices) vPlane[vIdx] else 128.toByte()
+            yuvBytes[pIdx + 2] = if (uIdx in uPlane.indices) uPlane[uIdx] else 128.toByte()
+          }
         }
       }
 
@@ -1035,6 +1973,20 @@ object DocumentEdgeDetector {
       }
       rawGray.release()
 
+      val colorLab = if (yuvBytes != null) {
+        val rawColor = Mat(sh, sw, CvType.CV_8UC3)
+        rawColor.put(0, 0, yuvBytes)
+        val rotColor = Mat()
+        when (normRot) {
+          90 -> Core.rotate(rawColor, rotColor, Core.ROTATE_90_CLOCKWISE)
+          180 -> Core.rotate(rawColor, rotColor, Core.ROTATE_180)
+          270 -> Core.rotate(rawColor, rotColor, Core.ROTATE_90_COUNTERCLOCKWISE)
+          else -> rawColor.copyTo(rotColor)
+        }
+        rawColor.release()
+        rotColor
+      } else null
+
       val w = gray.cols()
       val h = gray.rows()
       val denoised = Mat()
@@ -1042,27 +1994,63 @@ object DocumentEdgeDetector {
       val otsu = Mat()
       val otsuInv = Mat()
       val autoCanny = Mat()
+      val kLarge = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
       val kMed = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 7.0))
       val kTiny = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
 
       try {
         Imgproc.GaussianBlur(gray, denoised, Size(5.0, 5.0), 0.0)
-        buildNormalizedGradientMap(denoised, gradMag)
+        val labData = if (colorLab != null) {
+          buildFusedGradientMap(denoised, colorLab, gradMag)
+          ByteArray(w * h * 3).also { colorLab.get(0, 0, it) }
+        } else {
+          buildNormalizedGradientMap(denoised, gradMag)
+          null
+        }
         val gradData = FloatArray(w * h)
         gradMag.get(0, 0, gradData)
 
-        // Build pseudo-LAB? Skip for speed — use intensity contrast from gray matrix via small border mask
         val area = (w * h).toDouble()
         val minAreaRatio = if (mode == DetectionMode.ID_CARD) 0.05 else 0.08
         val candidates = mutableListOf<ScoredQuad>()
 
+        // Fast whole-paper color region + abrupt background step layers when chroma is available!
+        if (labData != null) {
+          val paperColor = estimatePaperLabColor(labData, w, h, mode)
+          val paperMask = buildPaperColorRegionMask(labData, paperColor, w, h, kLarge, kMed)
+          try {
+            collectCandidates(paperMask, gradData, labData, w, h, area, minAreaRatio, mode, "live_paper_color", candidates)
+          } finally {
+            paperMask.release()
+          }
+          detectQuadByAbruptColorTransition(labData, gradData, paperColor, w, h, mode)?.let { radial ->
+            if (isValidConvexQuad(radial)) {
+              scoreQuad(radial, gradData, labData, w, h, mode, "live_abrupt_color")?.let { candidates.add(it) }
+            }
+          }
+          if (mode == DetectionMode.ID_CARD) {
+            val bgClusters = samplePerimeterBackgroundClusters(labData, w, h)
+            val ringMask = buildBackgroundRingColorDiffMask(labData, bgClusters, w, h, kLarge, kMed)
+            try {
+              collectCandidates(ringMask, gradData, labData, w, h, area, minAreaRatio, mode, "live_id_ring_diff", candidates)
+            } finally {
+              ringMask.release()
+            }
+            detectIdCardByInwardColorJump(labData, gradData, bgClusters, w, h)?.let { inward ->
+              if (isValidConvexQuad(inward)) {
+                scoreQuad(inward, gradData, labData, w, h, mode, "live_id_inward_jump")?.let { candidates.add(it) }
+              }
+            }
+          }
+        }
+
         Imgproc.threshold(denoised, otsu, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
         Imgproc.morphologyEx(otsu, otsu, Imgproc.MORPH_CLOSE, kMed)
-        collectCandidates(otsu, gradData, null, w, h, area, minAreaRatio, mode, "live_otsu", candidates)
+        collectCandidates(otsu, gradData, labData, w, h, area, minAreaRatio, mode, "live_otsu", candidates)
 
         Core.bitwise_not(otsu, otsuInv)
         Imgproc.morphologyEx(otsuInv, otsuInv, Imgproc.MORPH_CLOSE, kMed)
-        collectCandidates(otsuInv, gradData, null, w, h, area, minAreaRatio, mode, "live_otsu_inv", candidates)
+        collectCandidates(otsuInv, gradData, labData, w, h, area, minAreaRatio, mode, "live_otsu_inv", candidates)
 
         val med = approximateMedian(denoised)
         val low = (med * 0.60).coerceIn(22.0, 110.0)
@@ -1070,23 +2058,61 @@ object DocumentEdgeDetector {
         Imgproc.Canny(denoised, autoCanny, low, high)
         Imgproc.dilate(autoCanny, autoCanny, kTiny)
         Imgproc.morphologyEx(autoCanny, autoCanny, Imgproc.MORPH_CLOSE, kMed)
-        collectCandidates(autoCanny, gradData, null, w, h, area, minAreaRatio, mode, "live_canny", candidates)
+        collectCandidates(autoCanny, gradData, labData, w, h, area, minAreaRatio, mode, "live_canny", candidates)
 
         val best = candidates.maxByOrNull { it.score } ?: return null
-        val minScore = if (mode == DetectionMode.ID_CARD) 0.42 else 0.44
-        if (best.score < minScore || best.edgeSupport < 0.18 || !isValidConvexQuad(best.quad)) return null
+        val minScore = if (mode == DetectionMode.ID_CARD) 0.37 else 0.41
+        if (best.score < minScore || best.edgeSupport < 0.15 || !isValidConvexQuad(best.quad)) return null
+
+        // Fast live gradient snapping for ID cards so the orange viewfinder frame locks tightly to edges
+        var liveQuad = best.quad
+        if (mode == DetectionMode.ID_CARD) {
+          val snapped = refineQuadWithGradients(liveQuad, gradData, w, h, 0.036)
+          if (snapped != null && isValidConvexQuad(snapped)) {
+            val sScore = scoreQuad(snapped, gradData, labData, w, h, mode, best.strategy)
+            if (sScore != null && sScore.edgeSupport >= best.edgeSupport - 0.015) {
+              liveQuad = snapped
+            }
+          }
+        }
 
         val confidence = ((best.score - 0.25) / 0.65).toFloat().coerceIn(0.1f, 0.99f)
-        DetectionResult(orderCornersAroundCentroid(best.quad.asList()), confidence, best.strategy)
+        DetectionResult(orderCornersAroundCentroid(liveQuad.asList()), confidence, best.strategy)
       } finally {
-        gray.release(); denoised.release(); gradMag.release()
+        gray.release(); colorLab?.release(); denoised.release(); gradMag.release()
         otsu.release(); otsuInv.release(); autoCanny.release()
-        kMed.release(); kTiny.release()
+        kLarge.release(); kMed.release(); kTiny.release()
       }
     } catch (_: Throwable) {
       null
     }
   }
+
+  /**
+   * Fast, rotation-aware live CameraX YUV_420_888 Y-plane detector.
+   * Delegates to [detectQuadFromYuv] without chroma planes.
+   */
+  fun detectQuadFromLuma(
+    luma: ByteArray,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    rotationDegrees: Int = 0,
+    mode: DetectionMode = DetectionMode.DOCUMENT,
+  ): DetectionResult? = detectQuadFromYuv(
+    yPlane = luma,
+    yRowStride = rowStride,
+    uPlane = null,
+    uRowStride = 0,
+    uPixelStride = 0,
+    vPlane = null,
+    vRowStride = 0,
+    vPixelStride = 0,
+    width = width,
+    height = height,
+    rotationDegrees = rotationDegrees,
+    mode = mode,
+  )
 
   /**
    * Maps a normalized upright quad from a rotated analysis frame (width=[frameW], height=[frameH])
@@ -1290,6 +2316,16 @@ object DocumentEdgeDetector {
     if (roundedCornerRatioOfWidth <= 0f) return warped
 
     // PRD Section 6.6: apply anti-aliased rounded-corner clip AFTER warpPerspective
+    val masked = applyRoundedCornerMask(warped, roundedCornerRatioOfWidth)
+    if (masked !== warped) warped.recycle()
+    return masked
+  }
+
+  /** Clips a card bitmap to anti-aliased rounded corners (safe to re-run after OpenCV RGB filters). */
+  fun applyRoundedCornerMask(source: Bitmap, roundedCornerRatioOfWidth: Float): Bitmap {
+    if (roundedCornerRatioOfWidth <= 0f) return source
+    val outW = source.width
+    val outH = source.height
     val masked = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(masked)
     val r = outW * roundedCornerRatioOfWidth
@@ -1297,8 +2333,7 @@ object DocumentEdgeDetector {
       addRoundRect(RectF(0f, 0f, outW.toFloat(), outH.toFloat()), r, r, Path.Direction.CW)
     }
     canvas.clipPath(clipPath)
-    canvas.drawBitmap(warped, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-    warped.recycle()
+    canvas.drawBitmap(source, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
     return masked
   }
 

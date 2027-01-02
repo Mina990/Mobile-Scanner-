@@ -1,6 +1,7 @@
 package com.example.engine.print
 
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
@@ -19,19 +20,49 @@ import java.io.FileOutputStream
  */
 object PrintHelper {
 
-  fun printPdf(context: Context, pdfFile: File, jobName: String) {
+  fun printPdf(
+    context: Context,
+    pdfFile: File,
+    jobName: String,
+    pageSize: com.example.core.model.PdfPageSize = com.example.core.model.PdfPageSize.A4,
+    isLandscape: Boolean = false,
+    grayscale: Boolean = false,
+    forceDuplex: Boolean = false,
+    pageCount: Int = PrintDocumentInfo.PAGE_COUNT_UNKNOWN,
+  ) {
     val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
-    val attributes = PrintAttributes.Builder()
-      .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+    val baseMedia = when (pageSize) {
+      com.example.core.model.PdfPageSize.A3 -> PrintAttributes.MediaSize.ISO_A3
+      com.example.core.model.PdfPageSize.A5 -> PrintAttributes.MediaSize.ISO_A5
+      com.example.core.model.PdfPageSize.A6 -> PrintAttributes.MediaSize.ISO_A6
+      com.example.core.model.PdfPageSize.LETTER -> PrintAttributes.MediaSize.NA_LETTER
+      com.example.core.model.PdfPageSize.LEGAL -> PrintAttributes.MediaSize.NA_LEGAL
+      com.example.core.model.PdfPageSize.PHOTO_4X6 -> PrintAttributes.MediaSize.NA_INDEX_4X6
+      else -> PrintAttributes.MediaSize.ISO_A4
+    }
+    val media = if (isLandscape) baseMedia.asLandscape() else baseMedia.asPortrait()
+    val attrBuilder = PrintAttributes.Builder()
+      .setMediaSize(media)
       .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
-      .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
-      .build()
-    printManager.print(jobName, FilePdfPrintAdapter(pdfFile, jobName), attributes)
+      .setColorMode(if (grayscale) PrintAttributes.COLOR_MODE_MONOCHROME else PrintAttributes.COLOR_MODE_COLOR)
+    if (forceDuplex && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      // Both Portrait (long-edge) and Landscape (short-edge) flip left <-> right
+      // so mirrored Back cards land directly behind their Front cards.
+      val duplexMode = if (isLandscape) {
+        PrintAttributes.DUPLEX_MODE_SHORT_EDGE
+      } else {
+        PrintAttributes.DUPLEX_MODE_LONG_EDGE
+      }
+      attrBuilder.setDuplexMode(duplexMode)
+    }
+    val attributes = attrBuilder.build()
+    printManager.print(jobName, FilePdfPrintAdapter(pdfFile, jobName, pageCount), attributes)
   }
 
   private class FilePdfPrintAdapter(
     private val file: File,
     private val docName: String,
+    private val knownPageCount: Int,
   ) : PrintDocumentAdapter() {
 
     override fun onLayout(
@@ -47,7 +78,7 @@ object PrintHelper {
       }
       val info = PrintDocumentInfo.Builder("$docName.pdf")
         .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
-        .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+        .setPageCount(knownPageCount)
         .build()
       callback.onLayoutFinished(info, true)
     }

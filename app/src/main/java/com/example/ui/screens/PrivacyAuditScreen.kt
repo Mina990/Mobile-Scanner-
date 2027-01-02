@@ -22,8 +22,12 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Pending
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -31,12 +35,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.data.ExportJobEntity
+import com.example.core.util.OfflineAuditReport
 import com.example.ui.components.MetricBadge
 import com.example.ui.components.OfflineStatusPill
 import com.example.ui.components.formatBytes
@@ -49,12 +55,20 @@ fun PrivacyAuditScreen(
   recentJobs: List<ExportJobEntity>,
   darkThemeEnabled: Boolean,
   autoDetectEnabled: Boolean,
+  auditReport: OfflineAuditReport? = null,
+  onRunAudit: () -> Unit = {},
+  onExportAuditReport: () -> Unit = {},
+  onPrintCalibrationSheet: () -> Unit = {},
   onToggleDarkTheme: (Boolean) -> Unit,
   onToggleAutoDetect: (Boolean) -> Unit,
   onCleanTempCache: () -> Unit,
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
+
+  LaunchedEffect(Unit) {
+    onRunAudit()
+  }
 
   LazyColumn(
     modifier = Modifier
@@ -169,7 +183,69 @@ fun PrivacyAuditScreen(
       }
     }
 
-    // Bundled offline engines & remaining release gates
+    // Live Phase 11 on-device security & 16 KB ELF self-audit
+    item {
+      Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+      ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text("Live On-Device Self-Audit", style = MaterialTheme.typography.titleSmall)
+            IconButton(
+              onClick = onRunAudit,
+              modifier = Modifier.testTag("privacy_rerun_audit_button"),
+            ) {
+              Icon(Icons.Rounded.Refresh, contentDescription = "Re-run self-audit", tint = MaterialTheme.colorScheme.primary)
+            }
+          }
+          if (auditReport == null) {
+            Text("Running offline verification checks…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          } else {
+            auditReport.checks.forEach { check ->
+              AuditRow(check.title, check.detail, check.passed)
+            }
+            if (auditReport.nativeLibs.isNotEmpty()) {
+              Text(
+                text = "Native .so inspected: ${auditReport.nativeLibs.size} (${auditReport.nativeLibs.count { it.aligned16Kb }} aligned ≥ 16 KB)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+              onClick = onExportAuditReport,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("privacy_export_audit_button"),
+            ) {
+              Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Export Report", maxLines = 1)
+            }
+            FilledTonalButton(
+              onClick = onPrintCalibrationSheet,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("privacy_calibration_sheet_button"),
+            ) {
+              Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("ID-1 Ruler", maxLines = 1)
+            }
+          }
+        }
+      }
+    }
+
+    // Bundled offline engines & remaining hardware release gates
     item {
       Card(
         shape = MaterialTheme.shapes.large,
@@ -178,11 +254,11 @@ fun PrivacyAuditScreen(
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text("Integrated Offline Engines", style = MaterialTheme.typography.titleSmall)
           AuditRow("OpenCV 4.13.0 (Apache 2.0)", "Multi-strategy HSV/Otsu/Canny contour detector & warpPerspective", true)
-          AuditRow("PdfBox-Android 2.0.27.0 (Apache 2.0)", "Structural Merge, Split, Watermark, Page Numbers & AES-256 encryption", true)
+          AuditRow("PdfBox-Android 2.0.27.0 (Apache 2.0)", "Merge, Split, Unlock, AES-256 encryption & digital PDF text extraction", true)
           AuditRow("ZXing Core 3.5.4 (Apache 2.0)", "100% offline QR & barcode scanner (CameraX + Gallery)", true)
-          AuditRow("Phase 6 • Neural OCR Weights", "Pending PP-OCR/Tesseract traineddata license & benchmark closure", false)
-          AuditRow("Phase 10 • Physical ID-1 Print", "Requires caliper check at 100% Actual Size on real printers", false)
-          AuditRow("Phase 11 • Packet & 16 KB Audit", "Requires live network capture & device ELF check before release", false)
+          AuditRow("Phase 6 • Scanned Photo OCR Weights", "Digital PDF text extraction is live; neural traineddata remains pending license/benchmark", false)
+          AuditRow("Phase 10 • Physical ID-1 Caliper Check", "Calibration PDF (100 mm ruler + duplex mirror) ready — verify at 100% on real printers", false)
+          AuditRow("Phase 11 • External Packet Capture", "On-device manifest/backup/ELF checks active — run network capture before store release", false)
         }
       }
     }

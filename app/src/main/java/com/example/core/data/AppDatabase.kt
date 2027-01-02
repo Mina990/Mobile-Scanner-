@@ -180,6 +180,9 @@ interface IdCardDao {
 
   @Query("DELETE FROM id_card_sessions WHERE id = :id")
   suspend fun deleteSession(id: String)
+
+  @Query("DELETE FROM id_card_sessions")
+  suspend fun deleteAllSessions()
 }
 
 @Dao

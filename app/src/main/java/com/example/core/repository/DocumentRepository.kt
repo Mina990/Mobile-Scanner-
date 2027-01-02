@@ -450,7 +450,16 @@ class DocumentRepository(
     updated
   }
 
-  suspend fun resetIdCardSession(): IdCardSessionEntity = withContext(Dispatchers.IO) {
+  suspend fun deleteIdSessionAndTempFiles(sessionId: String) = withContext(Dispatchers.IO) {
+    idDao.deleteSession(sessionId)
+    storage.deleteIdSessionFiles(sessionId)
+    storage.cleanupTempCaches()
+  }
+
+  suspend fun beginFreshIdCardSession(): IdCardSessionEntity = withContext(Dispatchers.IO) {
+    idDao.deleteAllSessions()
+    storage.clearAllIdSessionFiles()
+    storage.cleanupTempCaches()
     val now = System.currentTimeMillis()
     val fresh = IdCardSessionEntity(
       id = UUID.randomUUID().toString(),
@@ -466,6 +475,9 @@ class DocumentRepository(
     idDao.upsertSession(fresh)
     fresh
   }
+
+  suspend fun resetIdCardSession(previousSessionId: String? = null): IdCardSessionEntity =
+    beginFreshIdCardSession()
 
   suspend fun recordExportJob(
     sourceDocId: String?,

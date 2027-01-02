@@ -208,7 +208,7 @@ fun ScanCameraScreen(
     val previewView = remember {
       PreviewView(context).apply {
         scaleType = PreviewView.ScaleType.FILL_CENTER
-        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        implementationMode = PreviewView.ImplementationMode.PERFORMANCE
       }
     }
 
@@ -232,15 +232,16 @@ fun ScanCameraScreen(
         runCatching {
           provider = providerFuture.get()
           val rotation = view.display?.rotation ?: AndroidSurface.ROTATION_0
-          val preview = Preview.Builder()
-            .setTargetRotation(rotation)
-            .build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
           val highResSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
             .build()
+
+          val preview = Preview.Builder()
+            .setResolutionSelector(highResSelector)
+            .setTargetRotation(rotation)
+            .build()
+            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
           val capture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
@@ -250,29 +251,59 @@ fun ScanCameraScreen(
             .build()
           imageCaptureRef = capture
 
+          val analysisSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+              ResolutionStrategy(
+                android.util.Size(1280, 960),
+                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+              )
+            )
+            .build()
+
           val analysis = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setResolutionSelector(analysisSelector)
             .setTargetRotation(rotation)
             .build()
             .also { useCase ->
               useCase.setAnalyzer(analyzerExecutor) { proxy ->
                 try {
                   if (autoDetectEnabled) {
-                    val plane = proxy.planes.firstOrNull()
-                    if (plane != null) {
-                      val buffer = plane.buffer
-                      val bytes = ByteArray(buffer.remaining())
-                      buffer.get(bytes)
+                    val planes = proxy.planes
+                    val yPlane = planes.getOrNull(0)
+                    if (yPlane != null) {
+                      val yBuf = yPlane.buffer
+                      val yBytes = ByteArray(yBuf.remaining())
+                      yBuf.get(yBytes)
+
+                      val uPlane = planes.getOrNull(1)
+                      val uBytes = uPlane?.let { p ->
+                        val b = p.buffer
+                        ByteArray(b.remaining()).also { b.get(it) }
+                      }
+                      val vPlane = planes.getOrNull(2)
+                      val vBytes = vPlane?.let { p ->
+                        val b = p.buffer
+                        ByteArray(b.remaining()).also { b.get(it) }
+                      }
+
                       val rotDeg = proxy.imageInfo.rotationDegrees
                       val normRot = ((rotDeg % 360) + 360) % 360
                       val rW = if (normRot == 90 || normRot == 270) proxy.height else proxy.width
                       val rH = if (normRot == 90 || normRot == 270) proxy.width else proxy.height
-                      val rawResult = DocumentEdgeDetector.detectQuadFromLuma(
-                        luma = bytes,
+                      val rawResult = DocumentEdgeDetector.detectQuadFromYuv(
+                        yPlane = yBytes,
+                        yRowStride = yPlane.rowStride,
+                        uPlane = uBytes,
+                        uRowStride = uPlane?.rowStride ?: 0,
+                        uPixelStride = uPlane?.pixelStride ?: 0,
+                        vPlane = vBytes,
+                        vRowStride = vPlane?.rowStride ?: 0,
+                        vPixelStride = vPlane?.pixelStride ?: 0,
                         width = proxy.width,
                         height = proxy.height,
-                        rowStride = plane.rowStride,
                         rotationDegrees = rotDeg,
                         mode = detectionMode,
                       )
@@ -303,6 +334,21 @@ fun ScanCameraScreen(
             analysis,
           )
           cameraRef = cam
+          // Kick off crisp center autofocus for immediate document text clarity
+          cam?.let { bound ->
+            previewView.post {
+              runCatching {
+                val center = previewView.meteringPointFactory.createPoint(
+                  previewView.width * 0.5f,
+                  previewView.height * 0.5f,
+                )
+                val action = FocusMeteringAction.Builder(center, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                  .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS)
+                  .build()
+                bound.cameraControl.startFocusAndMetering(action)
+              }
+            }
+          }
           cameraError = null
         }.onFailure { err ->
           cameraError = err.message ?: "Camera unavailable on this device"
@@ -326,20 +372,45 @@ fun ScanCameraScreen(
           viewH = size.height,
         ).map { Offset(it.first, it.second) }
 
+        val isIdCard = detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD
         val path = Path().apply {
-          moveTo(mapped[0].x, mapped[0].y)
-          for (i in 1 until 4) lineTo(mapped[i].x, mapped[i].y)
-          close()
+          if (isIdCard) {
+            // Smooth rounded-corner polygon matching ISO/IEC 7810 ID-1 card curvature
+            val roundFrac = 0.085f
+            for (i in 0 until 4) {
+              val prev = mapped[(i + 3) % 4]
+              val curr = mapped[i]
+              val next = mapped[(i + 1) % 4]
+              val pIn = Offset(curr.x + (prev.x - curr.x) * roundFrac, curr.y + (prev.y - curr.y) * roundFrac)
+              val pOut = Offset(curr.x + (next.x - curr.x) * roundFrac, curr.y + (next.y - curr.y) * roundFrac)
+              if (i == 0) moveTo(pIn.x, pIn.y) else lineTo(pIn.x, pIn.y)
+              quadraticTo(curr.x, curr.y, pOut.x, pOut.y)
+            }
+            close()
+          } else {
+            moveTo(mapped[0].x, mapped[0].y)
+            for (i in 1 until 4) lineTo(mapped[i].x, mapped[i].y)
+            close()
+          }
         }
-        drawPath(path, color = OrangePrimary.copy(alpha = 0.16f))
+        val activeColor = if (isIdCard) Color(0xFF22C55E) else OrangePrimary
+        drawPath(path, color = activeColor.copy(alpha = 0.16f))
         drawPath(
           path,
-          color = OrangePrimary,
+          color = activeColor,
           style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
-        mapped.forEach { pt ->
-          drawCircle(Color.White, radius = 6.dp.toPx(), center = pt)
-          drawCircle(OrangePrimary, radius = 6.dp.toPx(), center = pt, style = Stroke(width = 2.5.dp.toPx()))
+        // Corner reticle accents showing exact detected vertices
+        mapped.forEachIndexed { i, pt ->
+          val prev = mapped[(i + 3) % 4]
+          val next = mapped[(i + 1) % 4]
+          val t = 0.14f
+          val arm1 = Offset(pt.x + (prev.x - pt.x) * t, pt.y + (prev.y - pt.y) * t)
+          val arm2 = Offset(pt.x + (next.x - pt.x) * t, pt.y + (next.y - pt.y) * t)
+          drawLine(Color.White, arm1, pt, strokeWidth = 3.5.dp.toPx(), cap = StrokeCap.Round)
+          drawLine(Color.White, pt, arm2, strokeWidth = 3.5.dp.toPx(), cap = StrokeCap.Round)
+          drawCircle(Color.White, radius = 5.5.dp.toPx(), center = pt)
+          drawCircle(activeColor, radius = 5.5.dp.toPx(), center = pt, style = Stroke(width = 2.5.dp.toPx()))
         }
       } else if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
         // Subtle ISO/IEC 7810 ID-1 guide frame when no lock yet so user places card neatly
@@ -429,13 +500,18 @@ fun ScanCameraScreen(
     // Status pill right above bottom shutter bar
     val statusText = when {
       !autoDetectEnabled -> "Auto edge detection off"
+      detectedQuad != null && detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD -> "ID corners locked — tap shutter"
       detectedQuad != null -> "Borders locked — tap shutter"
       detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD -> "Align ID card inside guide"
       else -> "Place paper on a contrasting surface"
     }
     Surface(
       shape = RoundedCornerShape(999.dp),
-      color = if (detectedQuad != null && autoDetectEnabled) OrangePrimary.copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.56f),
+      color = when {
+        detectedQuad != null && autoDetectEnabled && detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD -> Color(0xFF16A34A).copy(alpha = 0.92f)
+        detectedQuad != null && autoDetectEnabled -> OrangePrimary.copy(alpha = 0.92f)
+        else -> Color.Black.copy(alpha = 0.56f)
+      },
       modifier = Modifier
         .align(Alignment.BottomCenter)
         .navigationBarsPadding()

@@ -48,12 +48,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.example.core.model.EnhanceProfile
 import com.example.core.model.FilterType
 import com.example.core.model.QualityMetrics
@@ -79,7 +81,7 @@ fun EnhanceScreen(
 
   var profile by remember { mutableStateOf(EnhanceProfile.DOCUMENT) }
   var selectedFilter by remember { mutableStateOf(FilterType.ORIGINAL) }
-  var paperColor by remember { mutableFloatStateOf(0.55f) }
+  var paperColor by remember { mutableFloatStateOf(1.0f) }
   var applyToAll by remember { mutableStateOf(false) }
 
   var baseBmp by remember(pageId) { mutableStateOf<Bitmap?>(null) }
@@ -88,26 +90,40 @@ fun EnhanceScreen(
   var rendering by remember { mutableStateOf(true) }
   val filterThumbs = remember(pageId) { mutableStateMapOf<FilterType, Bitmap>() }
 
-  // Load main full preview whenever filter or Paper color slider changes
-  LaunchedEffect(pageId, selectedFilter, profile, paperColor) {
+  // Load high-resolution cropped base once per pageId so filter switching is instant and ultra-sharp
+  LaunchedEffect(pageId) {
     rendering = true
-    val result = previewEnhancement(pageId, selectedFilter, profile, paperColor)
+    val result = previewEnhancement(pageId, FilterType.ORIGINAL, profile, paperColor)
     if (result != null) {
-      if (baseBmp == null) baseBmp = result.first
+      baseBmp = result.first
       previewBmp = result.second
       quality = result.third
     }
     rendering = false
   }
 
-  // Generate live mini thumbnails for every filter chip (Screenshot 3!)
+  // Re-apply selected filter directly to full-quality cached base (no downsampling or disk re-decode)
+  LaunchedEffect(baseBmp, selectedFilter, profile, paperColor) {
+    val src = baseBmp ?: return@LaunchedEffect
+    rendering = true
+    val rendered = withContext(Dispatchers.Default) {
+      ImageEnhancer.applyFilter(src, selectedFilter, profile, paperColor)
+    }
+    previewBmp = rendered.bitmap
+    quality = rendered.quality
+    rendering = false
+  }
+
+  // Generate crisp live mini thumbnails for every filter chip at max paper color
   LaunchedEffect(baseBmp) {
     val src = baseBmp ?: return@LaunchedEffect
     withContext(Dispatchers.Default) {
-      val small = Bitmap.createScaledBitmap(src, 140, (140f * src.height / src.width.coerceAtLeast(1)).toInt().coerceIn(80, 220), true)
+      val thumbW = 220
+      val thumbH = (thumbW.toFloat() * src.height / src.width.coerceAtLeast(1)).toInt().coerceIn(120, 340)
+      val small = Bitmap.createScaledBitmap(src, thumbW, thumbH, true)
       for (f in FilterType.entries) {
         if (filterThumbs.containsKey(f)) continue
-        val thumb = ImageEnhancer.applyFilter(small, f, profile, 0.55f).bitmap
+        val thumb = ImageEnhancer.applyFilter(small, f, profile, 1.0f).bitmap
         filterThumbs[f] = thumb
       }
       if (small !== src) small.recycle()
@@ -171,6 +187,7 @@ fun EnhanceScreen(
           bitmap = display.asImageBitmap(),
           contentDescription = "Enhanced preview",
           contentScale = ContentScale.Fit,
+          filterQuality = FilterQuality.High,
           modifier = Modifier
             .fillMaxSize()
             .padding(6.dp),
@@ -221,6 +238,7 @@ fun EnhanceScreen(
                 bitmap = thumb.asImageBitmap(),
                 contentDescription = filter.displayName,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier.fillMaxSize(),
               )
             }
@@ -263,6 +281,12 @@ fun EnhanceScreen(
         modifier = Modifier
           .weight(1f)
           .testTag("enhance_paper_color_slider"),
+      )
+      Text(
+        text = "${(paperColor * 100f).roundToInt()}%",
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = OrangePrimary,
       )
     }
 

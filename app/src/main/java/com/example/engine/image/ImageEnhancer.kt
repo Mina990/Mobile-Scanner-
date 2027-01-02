@@ -32,7 +32,7 @@ object ImageEnhancer {
     source: Bitmap,
     filter: FilterType,
     profile: EnhanceProfile,
-    paperColor: Float = 0.55f, // 0f = darker/warmer natural, 1f = crisp bright white paper
+    paperColor: Float = 1.0f, // 0f = darker/warmer natural, 1f = crisp bright white paper
   ): EnhancementResult {
     if (filter == FilterType.ORIGINAL) {
       val copy = source.copy(Bitmap.Config.ARGB_8888, false)

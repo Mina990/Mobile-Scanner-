@@ -61,13 +61,17 @@ fun OcrExportScreen(
   pages: List<PageEntity>,
   onSaveTranscript: (String, String) -> Unit,
   onExportFormat: (String) -> Unit,
+  onExtractPdfText: ((List<String>) -> Unit) -> Unit = {},
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
 
   var selectedIdx by remember { mutableIntStateOf(0) }
   val activePage = pages.getOrNull(selectedIdx)
-  var transcriptText by remember(activePage?.id) { mutableStateOf(activePage?.ocrTranscript.orEmpty()) }
+  var extractedPdfPages by remember(document?.id) { mutableStateOf<List<String>>(emptyList()) }
+  var transcriptText by remember(activePage?.id, extractedPdfPages) {
+    mutableStateOf(activePage?.ocrTranscript.orEmpty().ifBlank { extractedPdfPages.getOrNull(selectedIdx).orEmpty() })
+  }
 
   LaunchedEffect(pages.size) {
     if (selectedIdx >= pages.size && pages.isNotEmpty()) selectedIdx = pages.lastIndex
@@ -112,6 +116,28 @@ fun OcrExportScreen(
         text = stringResource(R.string.ocr_gate_notice),
         isWarning = true,
       )
+
+      if (!document?.originalPdfPath.isNullOrBlank()) {
+        FilledTonalButton(
+          onClick = {
+            onExtractPdfText { extracted ->
+              extractedPdfPages = extracted
+              if (extracted.isNotEmpty()) {
+                selectedIdx = selectedIdx.coerceIn(0, extracted.lastIndex)
+                transcriptText = extracted.getOrNull(selectedIdx).orEmpty()
+              }
+            }
+          },
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("ocr_extract_pdf_text_button"),
+        ) {
+          Icon(Icons.Rounded.TextFields, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("Extract Embedded PDF Text (Offline)")
+        }
+      }
 
       if (pages.size > 1) {
         LazyRow(
@@ -166,8 +192,33 @@ fun OcrExportScreen(
           Spacer(modifier = Modifier.width(8.dp))
           Text("Save Transcript Locally")
         }
-      } ?: Text(
-        "No raster pages are available for transcript editing on this document.",
+      } ?: if (extractedPdfPages.isNotEmpty()) {
+        LazyRow(
+          contentPadding = PaddingValues(vertical = 2.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          itemsIndexed(extractedPdfPages) { index, _ ->
+            FilterChip(
+              selected = index == selectedIdx,
+              onClick = {
+                selectedIdx = index
+                transcriptText = extractedPdfPages[index]
+              },
+              label = { Text("Page ${index + 1}") },
+            )
+          }
+        }
+        OutlinedTextField(
+          value = transcriptText,
+          onValueChange = { transcriptText = it },
+          label = { Text("Extracted PDF Text — Page ${selectedIdx + 1}") },
+          minLines = 8,
+          maxLines = 16,
+          readOnly = true,
+          modifier = Modifier.fillMaxWidth().testTag("ocr_extracted_pdf_output"),
+        )
+      } else Text(
+        "No raster pages are available. For digital PDFs, tap Extract Embedded PDF Text above.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )

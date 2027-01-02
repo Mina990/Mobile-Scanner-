@@ -278,6 +278,10 @@ class StorageManager(private val context: Context) {
     File(idCardsRoot, sessionId).deleteRecursively()
   }
 
+  fun clearAllIdSessionFiles() {
+    idCardsRoot.listFiles()?.forEach { it.deleteRecursively() }
+  }
+
   fun getDirectorySizeBytes(dir: File): Long {
     if (!dir.exists()) return 0L
     return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -292,12 +296,17 @@ class StorageManager(private val context: Context) {
       getDirectorySizeBytes(exportsRoot) +
       getDirectorySizeBytes(signaturesRoot)
 
-  /** Cleans orphaned temp/shared files on startup without ever deleting immutable originals. */
+  /** Cleans orphaned temp/shared/camera-capture files without ever deleting saved documents. */
   fun cleanupTempCaches(): Int {
     var deleted = 0
     listOf(jobsCacheRoot, sharedCacheRoot).forEach { root ->
       root.listFiles()?.forEach { child ->
         if (child.deleteRecursively()) deleted++
+      }
+    }
+    context.cacheDir.listFiles()?.forEach { child ->
+      if (child.isFile && (child.name.startsWith("capture_") || child.name.startsWith("id_import_"))) {
+        if (child.delete()) deleted++
       }
     }
     Log.i("ClearScanRecovery", "Cleaned $deleted temporary cache entries")

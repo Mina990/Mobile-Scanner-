@@ -14,6 +14,7 @@ import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -297,6 +298,35 @@ object PdfToolkit {
     }
     outputs
   }
+
+  /**
+   * Unlocks an encrypted PDF using the user-supplied password and writes an unencrypted copy.
+   * Never persists or logs the password.
+   */
+  suspend fun decryptPdf(source: File, outputFile: File, password: String) =
+    withContext(Dispatchers.IO) {
+      PDDocument.load(source, password, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+        doc.isAllSecurityToBeRemoved = true
+        doc.save(outputFile)
+      }
+    }
+
+  /**
+   * Extracts embedded selectable text per page from a digital PDF offline via PdfBox-Android.
+   * Returns an empty string for pages containing only scanned raster images.
+   */
+  suspend fun extractEmbeddedTextByPage(sourcePdf: File): List<String> =
+    withContext(Dispatchers.IO) {
+      PDDocument.load(sourcePdf, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+        val stripper = PDFTextStripper()
+        val total = doc.numberOfPages
+        List(total) { idx ->
+          stripper.startPage = idx + 1
+          stripper.endPage = idx + 1
+          runCatching { stripper.getText(doc).trim() }.getOrDefault("")
+        }
+      }
+    }
 
   private fun sanitizeAscii(raw: String): String =
     raw.map { if (it.code in 32..126) it else ' ' }.joinToString("")

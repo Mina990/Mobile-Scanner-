@@ -34,11 +34,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +81,7 @@ fun PrintStudioScreen(
   document: DocumentEntity?,
   pages: List<PageEntity>,
   onPrintNow: (PrecisionPdfWriter.PdfExportOptions) -> Unit,
+  onPrintCalibrationSheet: (PdfPageSize) -> Unit = {},
   onBack: () -> Unit,
 ) {
   BackHandler(onBack = onBack)
@@ -89,9 +94,30 @@ fun PrintStudioScreen(
   }
   var paperSize by remember { mutableStateOf(PdfPageSize.A4) }
   var orientation by remember { mutableStateOf("Auto") }
-  var scaleMode by remember { mutableStateOf("Actual size") }
-  var margins by remember { mutableStateOf("Narrow") }
+  var scaleMode by remember { mutableStateOf("Fit to paper") }
+  var customScale by remember { mutableFloatStateOf(1.0f) }
+  var margins by remember { mutableStateOf("None") }
   var colorMode by remember { mutableStateOf("Color") }
+
+  fun buildPrintOptions(): PrecisionPdfWriter.PdfExportOptions {
+    val marginPts = when (margins) {
+      "None" -> 0.0
+      "Narrow" -> 12.0
+      else -> 28.0
+    }
+    return PrecisionPdfWriter.PdfExportOptions(
+      pageSize = paperSize,
+      fitInsidePage = scaleMode != "Fill paper",
+      fillPaper = scaleMode == "Fill paper",
+      actualSizeMode = scaleMode == "Actual size",
+      scalePercent = if (scaleMode == "Custom") customScale else 1.0f,
+      marginPt = marginPts,
+      orientationAuto = orientation == "Auto",
+      forceLandscape = orientation == "Landscape",
+      grayscale = colorMode == "Grayscale",
+      jpegQuality = 97,
+    )
+  }
 
   var previewBmp by remember(pages.firstOrNull()?.id) { mutableStateOf<Bitmap?>(null) }
 
@@ -108,12 +134,11 @@ fun PrintStudioScreen(
     }
   }
 
-  val paperAspect = remember(paperSize, orientation) {
+  val paperAspect = remember(paperSize, orientation, previewBmp) {
     val base = (paperSize.widthMm / paperSize.heightMm.coerceAtLeast(1.0)).toFloat()
-    when (orientation) {
-      "Landscape" -> 1f / base
-      else -> base
-    }
+    val bmp = previewBmp
+    val isLandscape = orientation == "Landscape" || (orientation == "Auto" && bmp != null && bmp.width > bmp.height)
+    if (isLandscape) 1f / base else base
   }
 
   val overflowWarning = paperSize == PdfPageSize.PHOTO_4X6 && scaleMode == "Actual size"
@@ -144,15 +169,7 @@ fun PrintStudioScreen(
     // Android print window launch card matching Screenshot 4
     item {
       Surface(
-        onClick = {
-          onPrintNow(
-            PrecisionPdfWriter.PdfExportOptions(
-              pageSize = paperSize,
-              fitInsidePage = scaleMode != "Fill paper",
-              jpegQuality = 92,
-            )
-          )
-        },
+        onClick = { onPrintNow(buildPrintOptions()) },
         shape = RoundedCornerShape(16.dp),
         color = ObsidianSurface,
         modifier = Modifier
@@ -219,11 +236,18 @@ fun PrintStudioScreen(
             val drawH: Float
             when (scaleMode) {
               "Actual size" -> {
-                drawW = innerW * 0.80f
-                drawH = (drawW / bmpRatio).coerceAtMost(innerH * 0.85f)
+                val baseScale = minOf(innerW / bmp.width, innerH / bmp.height)
+                drawW = bmp.width * baseScale
+                drawH = bmp.height * baseScale
+              }
+              "Custom" -> {
+                val baseScale = minOf(innerW / bmp.width, innerH / bmp.height) * customScale
+                drawW = bmp.width * baseScale
+                drawH = bmp.height * baseScale
               }
               "Fill paper" -> {
-                drawW = size.width; drawH = size.height
+                val scale = maxOf(size.width / bmp.width, size.height / bmp.height)
+                drawW = bmp.width * scale; drawH = bmp.height * scale
               }
               else -> {
                 val scale = minOf(innerW / bmp.width, innerH / bmp.height)
@@ -232,11 +256,13 @@ fun PrintStudioScreen(
             }
             val left = (size.width - drawW) / 2f
             val top = (size.height - drawH) / 2f
-            drawImage(
-              image = bmp.asImageBitmap(),
-              dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
-              dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
-            )
+            clipRect(0f, 0f, size.width, size.height) {
+              drawImage(
+                image = bmp.asImageBitmap(),
+                dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                dstSize = IntSize(drawW.roundToInt().coerceAtLeast(1), drawH.roundToInt().coerceAtLeast(1)),
+              )
+            }
           }
         }
       }
@@ -276,6 +302,22 @@ fun PrintStudioScreen(
         onSelect = { scaleMode = it },
       )
     }
+    if (scaleMode == "Custom") {
+      item {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Custom scale", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Text("${(customScale * 100f).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = OrangePrimary, fontWeight = FontWeight.Bold)
+          }
+          Slider(
+            value = customScale,
+            onValueChange = { customScale = it },
+            valueRange = 0.5f..1.5f,
+            modifier = Modifier.testTag("print_custom_scale_slider"),
+          )
+        }
+      }
+    }
     item {
       OptionPillRow(
         label = "Margins",
@@ -295,15 +337,7 @@ fun PrintStudioScreen(
 
     item {
       Button(
-        onClick = {
-          onPrintNow(
-            PrecisionPdfWriter.PdfExportOptions(
-              pageSize = paperSize,
-              fitInsidePage = scaleMode != "Fill paper",
-              jpegQuality = 92,
-            )
-          )
-        },
+        onClick = { onPrintNow(buildPrintOptions()) },
         colors = ButtonDefaults.buttonColors(containerColor = OrangePrimary),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
@@ -314,6 +348,19 @@ fun PrintStudioScreen(
         Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(20.dp))
         Spacer(modifier = Modifier.width(8.dp))
         Text("Open Print Dialog", fontWeight = FontWeight.Bold)
+      }
+    }
+
+    item {
+      OutlinedButton(
+        onClick = { onPrintCalibrationSheet(paperSize) },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+          .testTag("print_calibration_sheet_button"),
+      ) {
+        Text("Print 100% ID-1 Calibration Sheet (100 mm Ruler)")
       }
     }
 

@@ -18,8 +18,14 @@ import com.example.core.model.CardProfileType
 import com.example.core.model.DocumentQuad
 import com.example.core.model.EnhanceProfile
 import com.example.core.model.FilterType
+import com.example.core.model.IdCardArrangement
 import com.example.core.model.IdCardLayout
+import com.example.core.model.IdCardMode
+import com.example.core.model.IdCardPlacement
+import com.example.core.model.IdCardSlotItem
 import com.example.core.model.IdCardSpec
+import com.example.core.model.IdVerticalAlign
+import com.example.core.model.MultiCardSheetPlan
 import com.example.core.model.PdfInspection
 import com.example.core.model.PdfPageSize
 import com.example.core.model.QualityMetrics
@@ -27,6 +33,8 @@ import com.example.core.model.SourceType
 import com.example.core.model.VectorAnnotation
 import com.example.core.repository.DocumentRepository
 import com.example.core.util.JsonCodec
+import com.example.core.util.OfflineAuditReport
+import com.example.core.util.OfflineSecurityAuditor
 import com.example.engine.export.DocxExporter
 import com.example.engine.image.ImageEnhancer
 import com.example.engine.pdf.PdfToolkit
@@ -88,15 +96,62 @@ class MainViewModel(
   private val _activeIdSession = MutableStateFlow<IdCardSessionEntity?>(null)
   val activeIdSession: StateFlow<IdCardSessionEntity?> = _activeIdSession.asStateFlow()
 
+  private val _idSessionExported = MutableStateFlow(false)
+  val idSessionExported: StateFlow<Boolean> = _idSessionExported.asStateFlow()
+
+  private val _idPaperSize = MutableStateFlow(PdfPageSize.A4)
+  val idPaperSize: StateFlow<PdfPageSize> = _idPaperSize.asStateFlow()
+
+  private val _idIsLandscape = MutableStateFlow(false)
+  val idIsLandscape: StateFlow<Boolean> = _idIsLandscape.asStateFlow()
+
+  private val _idArrangement = MutableStateFlow(IdCardArrangement.STACKED)
+  val idArrangement: StateFlow<IdCardArrangement> = _idArrangement.asStateFlow()
+
+  private val _idVerticalAlign = MutableStateFlow(IdVerticalAlign.CENTER)
+  val idVerticalAlign: StateFlow<IdVerticalAlign> = _idVerticalAlign.asStateFlow()
+
+  private val _idCards = MutableStateFlow(listOf(IdCardSlotItem(id = "card_1", number = 1, includeBack = true)))
+  val idCards: StateFlow<List<IdCardSlotItem>> = _idCards.asStateFlow()
+
+  private val _idCardMode = MutableStateFlow(IdCardMode.DIFFERENT)
+  val idCardMode: StateFlow<IdCardMode> = _idCardMode.asStateFlow()
+
+  private val _idRepeatCount = MutableStateFlow(1)
+  val idRepeatCount: StateFlow<Int> = _idRepeatCount.asStateFlow()
+
+  private val _idFilter = MutableStateFlow(FilterType.ORIGINAL)
+  val idFilter: StateFlow<FilterType> = _idFilter.asStateFlow()
+
+  private val _idPaperColor = MutableStateFlow(1.0f)
+  val idPaperColor: StateFlow<Float> = _idPaperColor.asStateFlow()
+
   private val _lastInspection = MutableStateFlow<PdfInspection?>(null)
   val lastInspection: StateFlow<PdfInspection?> = _lastInspection.asStateFlow()
 
   private val _storageStats = MutableStateFlow(StorageStats())
   val storageStats: StateFlow<StorageStats> = _storageStats.asStateFlow()
 
+  private val _auditReport = MutableStateFlow<OfflineAuditReport?>(null)
+  val auditReport: StateFlow<OfflineAuditReport?> = _auditReport.asStateFlow()
+
+  private fun resetIdUiDefaults() {
+    _idSessionExported.value = false
+    _idPaperSize.value = PdfPageSize.A4
+    _idIsLandscape.value = false
+    _idArrangement.value = IdCardArrangement.STACKED
+    _idVerticalAlign.value = IdVerticalAlign.CENTER
+    _idCards.value = listOf(IdCardSlotItem(id = "card_1", number = 1, includeBack = true))
+    _idCardMode.value = IdCardMode.DIFFERENT
+    _idRepeatCount.value = 1
+    _idFilter.value = FilterType.ORIGINAL
+    _idPaperColor.value = 1.0f
+  }
+
   init {
     viewModelScope.launch {
-      _activeIdSession.value = repository.getOrCreateActiveIdSession()
+      _activeIdSession.value = repository.beginFreshIdCardSession()
+      _idSessionExported.value = false
       refreshStorageStats()
     }
   }
@@ -286,10 +341,10 @@ class MainViewModel(
     pageId: String,
     filter: FilterType,
     profile: EnhanceProfile,
-    paperColor: Float = 0.55f,
+    paperColor: Float = 1.0f,
   ): Triple<Bitmap, Bitmap, QualityMetrics>? = withContext(Dispatchers.Default) {
     val page = repository.getPage(pageId) ?: return@withContext null
-    val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 1100) ?: return@withContext null
+    val rawOrig = repository.storage.decodeSampledBitmap(page.originalPath, 2400) ?: return@withContext null
     val orig = rotateBitmapIfNeeded(rawOrig, page.rotationDegrees)
     val cropBase = if (page.cropJson != null) {
       val quad = JsonCodec.decodeQuad(page.cropJson) ?: DocumentQuad.FULL
@@ -303,7 +358,7 @@ class MainViewModel(
     pageId: String,
     filter: FilterType,
     profile: EnhanceProfile,
-    paperColor: Float = 0.55f,
+    paperColor: Float = 1.0f,
     applyToAll: Boolean = false,
     onDone: () -> Unit,
   ) {
@@ -393,6 +448,7 @@ class MainViewModel(
       }
       if (updated != null) {
         _activeIdSession.value = updated
+        _idSessionExported.value = false
         onReady()
       }
     }
@@ -403,7 +459,7 @@ class MainViewModel(
       val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
       val path = if (isFront) session.frontOriginalPath else session.backOriginalPath
       if (path.isNullOrBlank()) return@withContext null
-      val bmp = repository.storage.decodeSampledBitmap(path, 1600) ?: return@withContext null
+      val bmp = repository.storage.decodeSampledBitmap(path, 2800) ?: return@withContext null
       bmp to null
     }
 
@@ -417,19 +473,24 @@ class MainViewModel(
     viewModelScope.launch {
       val updated = runBusy(if (isFront) "Saving Front side…" else "Saving Back side…") {
         val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
-        val rawOrig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 2600)
+        val rawOrig = repository.storage.decodeSampledBitmap(imageFile.absolutePath, 3200)
           ?: error("Could not decode ID card capture")
         val orig = rotateBitmapIfNeeded(rawOrig, rotationDegrees)
         val targetRatio = session.customWidthMm / session.customHeightMm.coerceAtLeast(1.0)
         val radiusRatio = (session.customCornerRadiusMm / session.customWidthMm.coerceAtLeast(1.0)).toFloat()
-        val useQuad = quad ?: DocumentEdgeDetector.detectQuad(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
+        val useQuad = if (quad != null) {
+          quad
+        } else {
+          val det = DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
+          if (det != null) DocumentEdgeDetector.refineIdCardQuadOrKeep(orig, det.quad) else DocumentQuad.FULL
+        }
         val rectified = withContext(Dispatchers.Default) {
           DocumentEdgeDetector.rectifyPerspective(
             source = orig,
             quad = useQuad,
             forcedAspectRatio = targetRatio,
             roundedCornerRatioOfWidth = radiusRatio,
-            targetWidthPx = if (session.profileType == CardProfileType.ID1.name) IdCardSpec.ID1_PX_300DPI_W else 1100,
+            targetWidthPx = if (session.profileType == CardProfileType.ID1.name) IdCardSpec.ID1_PX_300DPI_W * 2 else 1600,
           )
         }
         orig.recycle()
@@ -439,6 +500,7 @@ class MainViewModel(
       }
       if (updated != null) {
         _activeIdSession.value = updated
+        _idSessionExported.value = false
         refreshStorageStats()
         emit(if (isFront) "Front saved securely — ready for Back" else "Back saved — ready to preview or print")
         onDone()
@@ -455,51 +517,556 @@ class MainViewModel(
   ) {
     viewModelScope.launch {
       val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
-      _activeIdSession.value = repository.updateIdSessionSettings(
+      val updated = repository.updateIdSessionSettings(
         session.id, profileType, layout, customWidthMm, customHeightMm, customRadiusMm
       )
+      _activeIdSession.value = updated
+      reconcileIdLayoutState(session = updated)
+    }
+  }
+
+  fun notifyIdMessage(message: String) {
+    emit(message, isError = true)
+  }
+
+  private fun effectiveIdCards(
+    cards: List<IdCardSlotItem> = _idCards.value,
+    mode: IdCardMode = _idCardMode.value,
+    repeatCount: Int = _idRepeatCount.value,
+  ): List<IdCardSlotItem> = IdCardSpec.expandEffectiveCards(cards, mode, repeatCount)
+
+  private fun currentMultiPlan(
+    session: IdCardSessionEntity? = _activeIdSession.value,
+    cards: List<IdCardSlotItem> = effectiveIdCards(),
+    paperSize: PdfPageSize = _idPaperSize.value,
+    isLandscape: Boolean = _idIsLandscape.value,
+    arrangement: IdCardArrangement = _idArrangement.value,
+    verticalAlign: IdVerticalAlign = _idVerticalAlign.value,
+  ): MultiCardSheetPlan {
+    return IdCardSpec.computeMultiCardPlan(
+      cards = cards,
+      pageSize = paperSize,
+      isLandscape = isLandscape,
+      arrangement = arrangement,
+      verticalAlign = verticalAlign,
+      cardW = session?.customWidthMm ?: IdCardSpec.ID1_WIDTH_MM,
+      cardH = session?.customHeightMm ?: IdCardSpec.ID1_HEIGHT_MM,
+      cornerR = session?.customCornerRadiusMm ?: IdCardSpec.ID1_CORNER_RADIUS_MM,
+    )
+  }
+
+  private fun reconcileIdLayoutState(
+    session: IdCardSessionEntity? = _activeIdSession.value,
+    cards: List<IdCardSlotItem> = effectiveIdCards(),
+    paperSize: PdfPageSize = _idPaperSize.value,
+    isLandscape: Boolean = _idIsLandscape.value,
+    arrangement: IdCardArrangement = _idArrangement.value,
+  ) {
+    val cardW = session?.customWidthMm ?: IdCardSpec.ID1_WIDTH_MM
+    val cardH = session?.customHeightMm ?: IdCardSpec.ID1_HEIGHT_MM
+    val cornerR = session?.customCornerRadiusMm ?: IdCardSpec.ID1_CORNER_RADIUS_MM
+
+    val availability = IdCardSpec.computeDynamicAvailability(
+      cards = cards,
+      selectedPaperSize = paperSize,
+      cardW = cardW,
+      cardH = cardH,
+      cornerR = cornerR,
+    )
+
+    var nextPaper = paperSize
+    val changes = mutableListOf<String>()
+
+    if (availability.availablePaperSizes.isNotEmpty() && nextPaper !in availability.availablePaperSizes) {
+      nextPaper = availability.availablePaperSizes.first()
+      _idPaperSize.value = nextPaper
+      changes.add("paper → ${nextPaper.shortLabel}")
+    }
+
+    val updatedAvailability = IdCardSpec.computeDynamicAvailability(
+      cards = cards,
+      selectedPaperSize = nextPaper,
+      cardW = cardW,
+      cardH = cardH,
+      cornerR = cornerR,
+    )
+
+    var nextLandscape = isLandscape
+    if (updatedAvailability.availableOrientations.isNotEmpty() && nextLandscape !in updatedAvailability.availableOrientations) {
+      nextLandscape = updatedAvailability.availableOrientations.first()
+      _idIsLandscape.value = nextLandscape
+      changes.add("orientation → ${if (nextLandscape) "Landscape" else "Portrait"}")
+    }
+
+    val plan = currentMultiPlan(
+      session = session,
+      cards = cards,
+      paperSize = nextPaper,
+      isLandscape = nextLandscape,
+      arrangement = arrangement,
+    )
+
+    if (!plan.fits) {
+      val fallback = when {
+        plan.canStacked -> IdCardArrangement.STACKED
+        plan.canSideBySide -> IdCardArrangement.SIDE_BY_SIDE
+        plan.canTwoPages -> IdCardArrangement.TWO_PAGES
+        else -> null
+      }
+      if (fallback != null && fallback != _idArrangement.value) {
+        _idArrangement.value = fallback
+        changes.add("layout → ${fallback.shortLabel}")
+      } else if (fallback == null) {
+        emit(plan.statusMessage, isError = true)
+        return
+      }
+    }
+
+    if (changes.isNotEmpty()) {
+      emit("Adjusted automatically (${changes.joinToString(", ")}) to fit all cards")
+    }
+  }
+
+  fun setIdPaperSize(size: PdfPageSize) {
+    val session = _activeIdSession.value
+    val effective = effectiveIdCards()
+    val availability = IdCardSpec.computeDynamicAvailability(
+      cards = effective,
+      selectedPaperSize = size,
+      cardW = session?.customWidthMm ?: IdCardSpec.ID1_WIDTH_MM,
+      cardH = session?.customHeightMm ?: IdCardSpec.ID1_HEIGHT_MM,
+      cornerR = session?.customCornerRadiusMm ?: IdCardSpec.ID1_CORNER_RADIUS_MM,
+    )
+    if (size !in availability.availablePaperSizes) {
+      emit(availability.paperHiddenReasons[size] ?: "${size.shortLabel} cannot fit all current cards.", isError = true)
+      return
+    }
+    _idPaperSize.value = size
+    reconcileIdLayoutState(cards = effective, paperSize = size)
+  }
+
+  fun setIdOrientation(isLandscape: Boolean) {
+    val session = _activeIdSession.value
+    val effective = effectiveIdCards()
+    val availability = IdCardSpec.computeDynamicAvailability(
+      cards = effective,
+      selectedPaperSize = _idPaperSize.value,
+      cardW = session?.customWidthMm ?: IdCardSpec.ID1_WIDTH_MM,
+      cardH = session?.customHeightMm ?: IdCardSpec.ID1_HEIGHT_MM,
+      cornerR = session?.customCornerRadiusMm ?: IdCardSpec.ID1_CORNER_RADIUS_MM,
+    )
+    if (isLandscape !in availability.availableOrientations) {
+      emit(availability.orientationHiddenReasons[isLandscape] ?: "Selected orientation cannot fit all current cards.", isError = true)
+      return
+    }
+    _idIsLandscape.value = isLandscape
+    reconcileIdLayoutState(cards = effective, isLandscape = isLandscape)
+  }
+
+  fun setIdArrangement(arrangement: IdCardArrangement) {
+    val check = currentMultiPlan(arrangement = arrangement)
+    if (!check.fits) {
+      val reason = when (arrangement) {
+        IdCardArrangement.STACKED -> check.stackedUnavailableReason
+        IdCardArrangement.SIDE_BY_SIDE -> check.sideBySideUnavailableReason
+        IdCardArrangement.TWO_PAGES -> check.twoPagesUnavailableReason
+      } ?: "Paper size is not enough for this layout."
+      emit(reason, isError = true)
+      return
+    }
+    _idArrangement.value = arrangement
+    val layout = if (arrangement == IdCardArrangement.TWO_PAGES) IdCardLayout.TWO_PAGES else IdCardLayout.ONE_PAGE
+    val session = _activeIdSession.value ?: return
+    viewModelScope.launch {
+      _activeIdSession.value = repository.updateIdSessionSettings(
+        session.id,
+        runCatching { CardProfileType.valueOf(session.profileType) }.getOrDefault(CardProfileType.ID1),
+        layout,
+        session.customWidthMm,
+        session.customHeightMm,
+        session.customCornerRadiusMm,
+      )
+    }
+  }
+
+  fun setIdCardMode(mode: IdCardMode) {
+    if (_idCardMode.value == mode) return
+    _idCardMode.value = mode
+    if (mode == IdCardMode.REPEAT) {
+      val currentPlan = currentMultiPlan(cards = effectiveIdCards(mode = IdCardMode.REPEAT, repeatCount = 1))
+      val safeMax = maxCopiesForCurrentSetup(currentPlan)
+      _idRepeatCount.value = _idRepeatCount.value.coerceIn(1, safeMax.coerceAtLeast(1))
+    }
+    reconcileIdLayoutState(cards = effectiveIdCards(mode = mode))
+  }
+
+  fun setIdRepeatCount(count: Int) {
+    val nextCount = count.coerceAtLeast(1)
+    if (_idCardMode.value != IdCardMode.REPEAT) {
+      _idRepeatCount.value = nextCount
+      return
+    }
+    val candidateCards = effectiveIdCards(mode = IdCardMode.REPEAT, repeatCount = nextCount)
+    val check = currentMultiPlan(cards = candidateCards)
+    if (!check.fits) {
+      emit(check.statusMessage, isError = true)
+      return
+    }
+    _idRepeatCount.value = nextCount
+    if (check.atCapacity) {
+      emit("Repeat set to $nextCount copy/copies — paper reached max capacity")
+    }
+  }
+
+  private fun maxCopiesForCurrentSetup(basePlan: MultiCardSheetPlan): Int {
+    val source = _idCards.value.firstOrNull() ?: return 1
+    val isA4Landscape = _idPaperSize.value == PdfPageSize.A4 && _idIsLandscape.value
+    return when {
+      _idArrangement.value == IdCardArrangement.TWO_PAGES -> basePlan.maxDuplexCards
+      isA4Landscape && source.includeBack -> minOf(basePlan.maxFaceSlots / 2, 3)
+      source.includeBack -> basePlan.maxFaceSlots / 2
+      else -> basePlan.maxFaceSlots
+    }.coerceAtLeast(1)
+  }
+
+  fun setIdVerticalAlign(align: IdVerticalAlign) {
+    _idVerticalAlign.value = align
+  }
+
+  fun setIdFilter(filter: FilterType) {
+    _idFilter.value = filter
+  }
+
+  fun setIdPaperColor(value: Float) {
+    _idPaperColor.value = value.coerceIn(0f, 1f)
+  }
+
+  fun addIdCard() {
+    if (_idCardMode.value == IdCardMode.REPEAT) {
+      emit("Cannot add different cards while Repeat ID 1 mode is selected.", isError = true)
+      return
+    }
+    val plan = currentMultiPlan()
+    if (!plan.canAddFrontOnlyCard) {
+      val msg = if (_idPaperSize.value == PdfPageSize.A4 && _idIsLandscape.value && _idArrangement.value != IdCardArrangement.TWO_PAGES && _idCards.value.any { it.includeBack }) {
+        "A4 Landscape allows up to 3 Front & Back cards in Stacked/Side-by-Side mode."
+      } else {
+        "Paper reached maximum capacity (${plan.maxFaceSlots} slot(s)) for ${plan.pageSize.shortLabel} ${if (plan.isLandscape) "Landscape" else "Portrait"}."
+      }
+      emit(msg, isError = true)
+      return
+    }
+    val nextNum = (_idCards.value.maxOfOrNull { it.number } ?: 0) + 1
+    val isA4Landscape = _idPaperSize.value == PdfPageSize.A4 && _idIsLandscape.value
+    val maxFacesHere = if (isA4Landscape && _idArrangement.value != IdCardArrangement.TWO_PAGES) {
+      minOf(plan.maxFaceSlots, 6)
+    } else {
+      plan.maxFaceSlots
+    }
+    // Include back by default only if paper capacity allows both faces immediately
+    val includeBack = if (_idArrangement.value == IdCardArrangement.TWO_PAGES) {
+      true
+    } else {
+      plan.usedSlots + 2 <= maxFacesHere
+    }
+    val newCard = IdCardSlotItem(
+      id = "card_${System.currentTimeMillis()}_$nextNum",
+      number = nextNum,
+      includeBack = includeBack,
+    )
+    val nextCards = _idCards.value + newCard
+    _idCards.value = nextCards
+    reconcileIdLayoutState(cards = nextCards)
+    val updatedPlan = currentMultiPlan(cards = nextCards)
+    if (updatedPlan.atCapacity) {
+      emit("Added ${newCard.label}${if (!includeBack) " (Front only)" else ""} — paper reached max capacity (${updatedPlan.usedSlots}/${updatedPlan.maxFaceSlots})")
+    }
+  }
+
+  fun removeIdCard(cardId: String) {
+    if (_idCards.value.size <= 1) return
+    val removed = _idCards.value.firstOrNull { it.id == cardId }
+    if (removed != null) {
+      listOfNotNull(
+        removed.frontOriginalPath,
+        removed.frontRectifiedPath,
+        removed.backOriginalPath,
+        removed.backRectifiedPath,
+      ).forEach { runCatching { File(it).delete() } }
+    }
+    val remaining = _idCards.value.filterNot { it.id == cardId }
+      .mapIndexed { idx, item -> item.copy(number = idx + 1) }
+    _idCards.value = remaining
+    _idSessionExported.value = false
+    reconcileIdLayoutState(cards = effectiveIdCards(cards = remaining))
+  }
+
+  fun toggleIdCardIncludeBack(cardId: String) {
+    val target = _idCards.value.firstOrNull { it.id == cardId } ?: return
+    val enablingBack = !target.includeBack
+    val nextCards = _idCards.value.map {
+      if (it.id == cardId) it.copy(includeBack = enablingBack) else it
+    }
+    if (enablingBack) {
+      val testEffective = effectiveIdCards(cards = nextCards)
+      val testPlan = currentMultiPlan(cards = testEffective)
+      if (!testPlan.fits) {
+        emit(testPlan.statusMessage, isError = true)
+        return
+      }
+    }
+    _idCards.value = nextCards
+    reconcileIdLayoutState(cards = effectiveIdCards(cards = nextCards))
+  }
+
+  fun stageIdCardSlotOriginal(cardId: String, isFront: Boolean, imageFile: File, onReady: () -> Unit) {
+    viewModelScope.launch {
+      val savedOrigPath = runBusy(if (isFront) "Preparing Front side…" else "Preparing Back side…") {
+        val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
+        val dir = repository.storage.idSessionDir(session.id)
+        val side = if (isFront) "front" else "back"
+        val orig = File(dir, "${cardId}_${side}_orig.jpg")
+        withContext(Dispatchers.IO) {
+          if (imageFile.canonicalPath != orig.canonicalPath) {
+            imageFile.copyTo(orig, overwrite = true)
+          }
+        }
+        orig.absolutePath
+      }
+      if (savedOrigPath != null) {
+        _idCards.value = _idCards.value.map { slot ->
+          if (slot.id != cardId) slot
+          else if (isFront) slot.copy(frontOriginalPath = savedOrigPath)
+          else slot.copy(backOriginalPath = savedOrigPath)
+        }
+        _idSessionExported.value = false
+        onReady()
+      }
+    }
+  }
+
+  suspend fun loadIdCardSlotCropSource(cardId: String, isFront: Boolean): Pair<Bitmap, DocumentQuad?>? =
+    withContext(Dispatchers.IO) {
+      val slot = _idCards.value.firstOrNull { it.id == cardId } ?: return@withContext null
+      val path = if (isFront) slot.frontOriginalPath else slot.backOriginalPath
+      if (path.isNullOrBlank()) return@withContext null
+      val bmp = repository.storage.decodeSampledBitmap(path, 2800) ?: return@withContext null
+      bmp to null
+    }
+
+  fun saveIdCardSlotFace(
+    cardId: String,
+    isFront: Boolean,
+    quad: DocumentQuad? = null,
+    rotationDegrees: Int = 0,
+    onDone: () -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      val resultPath = runBusy(if (isFront) "Processing Front side…" else "Processing Back side…") {
+        val session = _activeIdSession.value ?: repository.getOrCreateActiveIdSession()
+        val slot = _idCards.value.firstOrNull { it.id == cardId } ?: error("ID card slot not found")
+        val origPath = (if (isFront) slot.frontOriginalPath else slot.backOriginalPath)
+          ?: error("Original image missing")
+        val rawOrig = repository.storage.decodeSampledBitmap(origPath, 3200)
+          ?: error("Could not decode ID card capture")
+        val orig = rotateBitmapIfNeeded(rawOrig, rotationDegrees)
+        val targetRatio = session.customWidthMm / session.customHeightMm.coerceAtLeast(1.0)
+        val radiusRatio = (session.customCornerRadiusMm / session.customWidthMm.coerceAtLeast(1.0)).toFloat()
+        val useQuad = if (quad != null) {
+          quad
+        } else {
+          val det = DocumentEdgeDetector.detectQuadOrNull(orig, DocumentEdgeDetector.DetectionMode.ID_CARD)
+          if (det != null) DocumentEdgeDetector.refineIdCardQuadOrKeep(orig, det.quad) else DocumentQuad.FULL
+        }
+        val rectified = withContext(Dispatchers.Default) {
+          DocumentEdgeDetector.rectifyPerspective(
+            source = orig,
+            quad = useQuad,
+            forcedAspectRatio = targetRatio,
+            roundedCornerRatioOfWidth = radiusRatio,
+            targetWidthPx = if (session.profileType == CardProfileType.ID1.name) IdCardSpec.ID1_PX_300DPI_W * 2 else 1600,
+          )
+        }
+        orig.recycle()
+        val side = if (isFront) "front" else "back"
+        val rectFile = File(repository.storage.idSessionDir(session.id), "${cardId}_${side}_rect.jpg")
+        repository.storage.saveBitmapJpeg(rectified, rectFile, 98)
+        rectified.recycle()
+        rectFile.absolutePath
+      }
+      if (resultPath != null) {
+        _idCards.value = _idCards.value.map { slot ->
+          if (slot.id != cardId) slot
+          else if (isFront) slot.copy(frontRectifiedPath = resultPath)
+          else slot.copy(backRectifiedPath = resultPath)
+        }
+        _idSessionExported.value = false
+        refreshStorageStats()
+        emit(if (isFront) "Front saved securely" else "Back saved securely")
+        onDone()
+      }
+    }
+  }
+
+  private fun applyIdCardFilterIfNeeded(
+    raw: Bitmap?,
+    filter: FilterType,
+    paperColor: Float,
+    cornerRadiusRatio: Float,
+  ): Bitmap? {
+    if (raw == null) return null
+    if (filter == FilterType.ORIGINAL) return raw
+    val filtered = ImageEnhancer.applyFilter(raw, filter, EnhanceProfile.ID_CARD, paperColor).bitmap
+    if (filtered !== raw) raw.recycle()
+    val masked = DocumentEdgeDetector.applyRoundedCornerMask(filtered, cornerRadiusRatio)
+    if (masked !== filtered) filtered.recycle()
+    return masked
+  }
+
+  private suspend fun buildBitmapsForPlan(
+    plan: MultiCardSheetPlan,
+    session: IdCardSessionEntity,
+  ): Map<String, Bitmap> {
+    val radiusRatio = (session.customCornerRadiusMm / session.customWidthMm.coerceAtLeast(1.0)).toFloat()
+    val filter = _idFilter.value
+    val paperColor = _idPaperColor.value
+    val result = mutableMapOf<String, Bitmap>()
+    val distinctPaths = plan.frames.mapNotNull { it.imagePath }.distinct()
+    for (path in distinctPaths) {
+      val raw = repository.storage.decodeSampledBitmap(path, 2400) ?: continue
+      val processed = withContext(Dispatchers.Default) {
+        applyIdCardFilterIfNeeded(raw, filter, paperColor, radiusRatio)
+      }
+      if (processed != null) result[path] = processed
+    }
+    return result
+  }
+
+  fun beginFreshIdCardSession() {
+    viewModelScope.launch {
+      _activeIdSession.value = repository.beginFreshIdCardSession()
+      resetIdUiDefaults()
+      refreshStorageStats()
     }
   }
 
   fun startNewIdCardSession() {
     viewModelScope.launch {
-      _activeIdSession.value = repository.resetIdCardSession()
+      _activeIdSession.value = repository.beginFreshIdCardSession()
+      resetIdUiDefaults()
+      refreshStorageStats()
       emit("Started new ID Card session")
+    }
+  }
+
+  fun discardIdCardAndExit(onDone: () -> Unit) {
+    viewModelScope.launch {
+      val prevId = _activeIdSession.value?.id
+      _activeIdSession.value = runBusy("Clearing captured ID photos…") {
+        repository.resetIdCardSession(prevId)
+      } ?: _activeIdSession.value
+      resetIdUiDefaults()
+      refreshStorageStats()
+      emit("Exited without saving — captured photos deleted")
+      onDone()
+    }
+  }
+
+  fun saveIdCardPdfAndExit(onDone: () -> Unit) {
+    viewModelScope.launch {
+      val savedFile = runBusy("Saving ID PDF & cleaning temp files…") {
+        val session = _activeIdSession.value ?: error("No active ID card session")
+        val hasAnyImage = _idCards.value.any { !it.frontRectifiedPath.isNullOrBlank() || !it.backRectifiedPath.isNullOrBlank() }
+        if (!hasAnyImage) error("Capture at least one card photo first")
+        var plan = currentMultiPlan(session = session)
+        if (!plan.fits) {
+          val fallback = when {
+            plan.canTwoPages -> IdCardArrangement.TWO_PAGES
+            plan.canStacked -> IdCardArrangement.STACKED
+            plan.canSideBySide -> IdCardArrangement.SIDE_BY_SIDE
+            else -> error(plan.statusMessage)
+          }
+          plan = currentMultiPlan(session = session, arrangement = fallback)
+        }
+        val bitmaps = buildBitmapsForPlan(plan, session)
+        if (bitmaps.isEmpty()) error("No captured images available to export")
+        val file = File(
+          repository.storage.exportsDir(),
+          "ClearScan_ID_${plan.pageSize.shortLabel}_${_idCards.value.size}cards_${System.currentTimeMillis()}.pdf",
+        )
+        withContext(Dispatchers.IO) {
+          PrecisionPdfWriter.writeMultiIdCardPdf(file, plan, bitmaps)
+        }
+        bitmaps.values.forEach { it.recycle() }
+        val pages = PdfToolkit.validatePdfReadable(file)
+        if (pages <= 0) error("Generated PDF failed reopen validation")
+        repository.recordExportJob(null, "ID_CARD_PDF", "SUCCEEDED", file.absolutePath)
+        _activeIdSession.value = repository.beginFreshIdCardSession()
+        resetIdUiDefaults()
+        file
+      }
+      if (savedFile != null) {
+        refreshStorageStats()
+        emit("Saved ${savedFile.name} & deleted temporary captured photos")
+        onDone()
+      }
     }
   }
 
   fun exportIdCardPdf(context: Context, share: Boolean, print: Boolean) {
     viewModelScope.launch {
-      val outFile = runBusy("Building exact-mm A4 PDF…") {
+      var usedPlan: MultiCardSheetPlan? = null
+      val outFile = runBusy("Building exact-mm ${idPaperSize.value.shortLabel} PDF…") {
         val session = _activeIdSession.value ?: error("No active ID card session")
-        val front = session.frontRectifiedPath?.let { repository.storage.decodeSampledBitmap(it, 1600) }
-        val back = session.backRectifiedPath?.let { repository.storage.decodeSampledBitmap(it, 1600) }
-        if (front == null && back == null) error("Capture at least one side first")
-        val layout = runCatching { IdCardLayout.valueOf(session.layout) }.getOrDefault(IdCardLayout.ONE_PAGE)
-        val file = File(repository.storage.exportsDir(), "ClearScan_ID_${layout.name}_${System.currentTimeMillis()}.pdf")
+        val plan = currentMultiPlan(session = session)
+        if (!plan.fits) error(plan.statusMessage)
+        usedPlan = plan
+        val bitmaps = buildBitmapsForPlan(plan, session)
+        if (bitmaps.isEmpty()) error("Capture at least one card photo first")
+        val file = File(
+          repository.storage.exportsDir(),
+          "ClearScan_ID_${plan.pageSize.shortLabel}_${_idCards.value.size}cards_${System.currentTimeMillis()}.pdf",
+        )
         withContext(Dispatchers.IO) {
-          PrecisionPdfWriter.writeIdCardPdf(
-            outputFile = file,
-            frontBitmap = front,
-            backBitmap = back,
-            layout = layout,
-            cardWidthMm = session.customWidthMm,
-            cardHeightMm = session.customHeightMm,
-            cornerRadiusMm = session.customCornerRadiusMm,
-          )
+          PrecisionPdfWriter.writeMultiIdCardPdf(file, plan, bitmaps)
         }
-        front?.recycle()
-        back?.recycle()
+        bitmaps.values.forEach { it.recycle() }
         val pages = PdfToolkit.validatePdfReadable(file)
         if (pages <= 0) error("Generated PDF failed reopen validation")
         repository.recordExportJob(null, "ID_CARD_PDF", "SUCCEEDED", file.absolutePath)
+        _activeIdSession.value = repository.beginFreshIdCardSession()
+        resetIdUiDefaults()
         file
       }
       if (outFile != null) {
+        val p = usedPlan
+        refreshStorageStats()
         when {
-          print -> PrintHelper.printPdf(context, outFile, "ClearScan ID Card")
-          share -> repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share ID Card PDF")
-          else -> emit("Saved A4 PDF (${outFile.name}) — exact float MediaBox verified")
+          print -> {
+            val hasBackPage = p?.arrangement == IdCardArrangement.TWO_PAGES && p.frames.any { it.pageIndex == 1 }
+            PrintHelper.printPdf(
+              context = context,
+              pdfFile = outFile,
+              jobName = "ClearScan ID Card",
+              pageSize = p?.pageSize ?: PdfPageSize.A4,
+              isLandscape = p?.isLandscape ?: false,
+              grayscale = false,
+              forceDuplex = hasBackPage,
+              pageCount = if (hasBackPage) 2 else 1,
+            )
+            emit(
+              if (hasBackPage) {
+                "Sent ${outFile.name} (Double Sided) to print — ID fields & temporary photos cleared"
+              } else {
+                "Sent ${outFile.name} to print — ID fields & temporary photos cleared"
+              }
+            )
+          }
+          share -> {
+            repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share ID Card PDF")
+            emit("Shared ${outFile.name} — ID fields & temporary photos cleared")
+          }
+          else -> emit("Saved ${outFile.name} — ID fields & temporary photos cleared")
         }
       }
     }
@@ -561,6 +1128,7 @@ class MainViewModel(
     print: Boolean = false,
   ) {
     viewModelScope.launch {
+      var exportedIsLandscape = options.forceLandscape
       val outFile = runBusy(if (!password.isNullOrBlank()) "Encrypting PDF (AES-256)…" else "Building PDF…") {
         val doc = repository.getDocument(documentId) ?: error("Document not found")
         val rawOut = repository.storage.createTempJobFile("pdf_raw", "pdf")
@@ -586,7 +1154,7 @@ class MainViewModel(
           val pages = repository.getPages(documentId)
           if (pages.isEmpty()) error("Document has no pages")
           val maxDim = when {
-            options.jpegQuality >= 88 -> 2800
+            options.jpegQuality >= 88 -> 3000
             options.jpegQuality >= 70 -> 1700
             else -> 1100
           }
@@ -601,6 +1169,9 @@ class MainViewModel(
             val wPt = if (options.pageSize == PdfPageSize.ORIGINAL) rotated.width * 72.0 / 200.0 else options.pageSize.widthMm * IdCardSpec.MM_TO_PT
             val hPt = if (options.pageSize == PdfPageSize.ORIGINAL) rotated.height * 72.0 / 200.0 else options.pageSize.heightMm * IdCardSpec.MM_TO_PT
             PrecisionPdfWriter.PageImage(rotated, wPt, hPt, lines)
+          }
+          if (imgs.isNotEmpty() && options.orientationAuto) {
+            exportedIsLandscape = imgs.first().bitmap.width > imgs.first().bitmap.height
           }
           withContext(Dispatchers.IO) { PrecisionPdfWriter.writeImagesPdf(rawOut, imgs, options) }
           imgs.forEach { it.bitmap.recycle() }
@@ -622,7 +1193,14 @@ class MainViewModel(
       }
       if (outFile != null) {
         when {
-          print -> PrintHelper.printPdf(context, outFile, outFile.nameWithoutExtension)
+          print -> PrintHelper.printPdf(
+            context = context,
+            pdfFile = outFile,
+            jobName = outFile.nameWithoutExtension,
+            pageSize = options.pageSize,
+            isLandscape = exportedIsLandscape,
+            grayscale = options.grayscale,
+          )
           shareToWhatsApp -> repository.storage.shareFileToWhatsApp(outFile, "application/pdf", "Share via WhatsApp")
           share -> repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share PDF")
           else -> emit("Saved ${outFile.name}")
@@ -793,6 +1371,131 @@ class MainViewModel(
       if (out != null) {
         emit("Exported ${out.first.name}")
         if (share) repository.storage.shareFileViaSheets(out.first, out.second, out.third)
+      }
+    }
+  }
+
+  /** Extracts embedded selectable text per page from a digital PDF offline via PdfBox-Android. */
+  fun extractEmbeddedPdfText(documentId: String, onDone: (List<String>) -> Unit) {
+    viewModelScope.launch {
+      val extracted = runBusy("Extracting embedded PDF text…") {
+        val doc = repository.getDocument(documentId) ?: error("Document not found")
+        val pdfPath = doc.originalPdfPath ?: error("Text extraction works on imported digital PDFs")
+        val pdfFile = File(pdfPath)
+        if (!pdfFile.exists()) error("PDF file not found on device")
+        val textPages = PdfToolkit.extractEmbeddedTextByPage(pdfFile)
+        val dbPages = repository.getPages(documentId)
+        dbPages.forEachIndexed { idx, p ->
+          val t = textPages.getOrNull(idx).orEmpty()
+          if (t.isNotBlank()) repository.updatePageOcrTranscript(p.id, t)
+        }
+        textPages
+      }
+      if (extracted != null) {
+        val nonEmpty = extracted.count { it.isNotBlank() }
+        emit(
+          if (nonEmpty > 0) "Extracted text from $nonEmpty page(s) offline"
+          else "No embedded text found — scanned pages need manual transcript or future OCR weights"
+        )
+        onDone(extracted)
+      }
+    }
+  }
+
+  /** Unlocks an encrypted PDF using the provided password without ever saving the password. */
+  fun decryptDocumentPdf(documentId: String, password: String) {
+    viewModelScope.launch {
+      val outFile = runBusy("Unlocking PDF (PdfBox-Android)…") {
+        val doc = repository.getDocument(documentId) ?: error("Document not found")
+        val srcPath = doc.originalPdfPath ?: error("Selected document is not an imported PDF")
+        val out = File(repository.storage.exportsDir(), "${safeFileBase(doc.title)}_unlocked.pdf")
+        PdfToolkit.decryptPdf(File(srcPath), out, password)
+        if (PdfToolkit.validatePdfReadable(out) <= 0) error("Unlocked PDF failed verification")
+        repository.recordExportJob(doc.id, "UNLOCK_PDF", "SUCCEEDED", out.absolutePath)
+        out
+      }
+      if (outFile != null) {
+        emit("Unlocked PDF saved: ${outFile.name}")
+        repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share Unlocked PDF")
+      }
+    }
+  }
+
+  /** Phase 10 helper: generates exact-mm 100% ID-1 calibration + duplex mirror test sheet PDF. */
+  fun exportCalibrationSheet(
+    context: Context,
+    pageSize: PdfPageSize = PdfPageSize.A4,
+    print: Boolean = true,
+  ) {
+    viewModelScope.launch {
+      val outFile = runBusy("Generating ${pageSize.shortLabel} calibration sheet…") {
+        val file = File(
+          repository.storage.exportsDir(),
+          "ClearScan_Calibration_${pageSize.shortLabel}_ID1.pdf",
+        )
+        withContext(Dispatchers.IO) {
+          PrecisionPdfWriter.writeCalibrationSheetPdf(file, pageSize)
+        }
+        val pages = PdfToolkit.validatePdfReadable(file)
+        if (pages <= 0) error("Calibration PDF failed verification")
+        repository.recordExportJob(null, "CALIBRATION_SHEET_PDF", "SUCCEEDED", file.absolutePath)
+        file
+      }
+      if (outFile != null) {
+        refreshStorageStats()
+        if (print) {
+          PrintHelper.printPdf(
+            context = context,
+            pdfFile = outFile,
+            jobName = "ClearScan ID-1 Calibration",
+            pageSize = pageSize,
+            isLandscape = false,
+            grayscale = false,
+            forceDuplex = true,
+            pageCount = 2,
+          )
+          emit("Calibration sheet ready — print at 100% Actual Size")
+        } else {
+          repository.storage.shareFileViaSheets(outFile, "application/pdf", "Share Calibration Sheet")
+        }
+      }
+    }
+  }
+
+  /** Phase 11 helper: runs live on-device permission, backup, storage, and ELF 16 KB alignment checks. */
+  fun runOfflineSecurityAudit() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val report = OfflineSecurityAuditor.runAudit(
+        context = getApplication(),
+        storage = repository.storage,
+        docCount = documentCount.value,
+        pageCount = totalPageCount.value,
+      )
+      _auditReport.value = report
+      refreshStorageStats()
+    }
+  }
+
+  fun exportAuditReport() {
+    viewModelScope.launch {
+      val outFile = runBusy("Exporting offline audit report…") {
+        val report = OfflineSecurityAuditor.runAudit(
+          context = getApplication(),
+          storage = repository.storage,
+          docCount = documentCount.value,
+          pageCount = totalPageCount.value,
+        )
+        _auditReport.value = report
+        val file = File(repository.storage.exportsDir(), "ClearScan_Audit_${System.currentTimeMillis()}.txt")
+        withContext(Dispatchers.IO) {
+          file.writeText(report.toPlainText(), Charsets.UTF_8)
+        }
+        repository.recordExportJob(null, "OFFLINE_AUDIT_REPORT", "SUCCEEDED", file.absolutePath)
+        file
+      }
+      if (outFile != null) {
+        refreshStorageStats()
+        repository.storage.shareFileViaSheets(outFile, "text/plain", "Share Offline Audit Report")
       }
     }
   }

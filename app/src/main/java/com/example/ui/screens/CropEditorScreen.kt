@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -104,23 +105,45 @@ fun CropEditorScreen(
   val edgeGrabRadiusPx = remember(density) { with(density) { 28.dp.toPx() } }
 
   var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+  var snapMap by remember { mutableStateOf<DocumentEdgeDetector.EdgeSnapMap?>(null) }
+  var magneticSnapEnabled by remember { mutableStateOf(true) }
+  var isSnapped by remember { mutableStateOf(false) }
   var quad by remember { mutableStateOf(defaultInsetQuad(detectionMode, 1f, 1f)) }
   var boxSize by remember { mutableStateOf(IntSize.Zero) }
   var draggingIndex by remember { mutableIntStateOf(-1) }
   var isDetecting by remember { mutableStateOf(false) }
   var rotationDeg by remember { mutableIntStateOf(0) }
-  var helperHint by remember { mutableStateOf("Drag the dots to the paper corners") }
+  var helperHint by remember { mutableStateOf("Drag dots near borders — magnet snaps to edges") }
+
+  // Build fast magnetic edge/color-jump snap map once per loaded or rotated bitmap
+  LaunchedEffect(bitmap) {
+    val bmp = bitmap ?: return@LaunchedEffect
+    snapMap = withContext(Dispatchers.Default) {
+      DocumentEdgeDetector.buildEdgeSnapMap(bmp)
+    }
+  }
 
   fun runAutoDetect(targetBmp: Bitmap) {
     isDetecting = true
+    helperHint = if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
+      "Analyzing ID borders at high precision…"
+    } else {
+      "Analyzing page borders at high precision…"
+    }
     scope.launch {
       val result = withContext(Dispatchers.Default) {
-        DocumentEdgeDetector.detectQuadOrNull(targetBmp, detectionMode)
+        val detected = DocumentEdgeDetector.detectQuadOrNull(targetBmp, detectionMode)
+        if (detected != null && detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
+          val polished = DocumentEdgeDetector.refineIdCardQuadOrKeep(targetBmp, detected.quad)
+          detected.copy(quad = polished)
+        } else {
+          detected
+        }
       }
       if (result != null) {
         quad = result.quad
         helperHint = if (detectionMode == DocumentEdgeDetector.DetectionMode.ID_CARD) {
-          "Card borders detected (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
+          "ID borders detected & refined (${(result.confidence * 100).roundToInt()}%) — verify corners"
         } else {
           "Borders detected (${(result.confidence * 100).roundToInt()}%) — adjust if needed"
         }
@@ -243,6 +266,9 @@ fun CropEditorScreen(
         val imgBmp = remember(bmp) { bmp.asImageBitmap() }
         val currentQuad by rememberUpdatedState(quad)
         val currentRect by rememberUpdatedState(imgRect)
+        val currentSnapMap by rememberUpdatedState(snapMap)
+        val currentMagnet by rememberUpdatedState(magneticSnapEnabled)
+        val snapGreen = Color(0xFF22C55E)
 
         Canvas(
           modifier = Modifier
@@ -275,21 +301,30 @@ fun CropEditorScreen(
                     screenPts[bestCorner].y - down.position.y,
                   )
                   draggingIndex = bestCorner
+                  isSnapped = false
                   down.consume()
 
                   drag(down.id) { change ->
                     change.consume()
                     val targetX = change.position.x + grabOffset.x
                     val targetY = change.position.y + grabOffset.y
-                    val nx = ((targetX - l) / w).coerceIn(0.004f, 0.996f)
-                    val ny = ((targetY - t) / h).coerceIn(0.004f, 0.996f)
+                    val rawX = ((targetX - l) / w).coerceIn(0.004f, 0.996f)
+                    val rawY = ((targetY - t) / h).coerceIn(0.004f, 0.996f)
+                    val map = currentSnapMap
+                    val (finalPt, didSnap) = if (currentMagnet && map != null) {
+                      map.snapCorner(rawX, rawY, radiusNorm = 0.036f)
+                    } else {
+                      NormPoint(rawX, rawY) to false
+                    }
+                    isSnapped = didSnap
                     val updated = currentQuad.asList().toMutableList()
-                    updated[bestCorner] = NormPoint(nx, ny)
+                    updated[bestCorner] = finalPt
                     quad = DocumentQuad.fromList(updated)
                   }
                   draggingIndex = -1
+                  isSnapped = false
                 } else {
-                  // 2. Check nearest edge midpoint -> slide whole side smoothly!
+                  // 2. Check nearest edge midpoint -> slide whole side smoothly with magnetic border lock!
                   var bestEdge = -1
                   var bestEdgeDist = Float.MAX_VALUE
                   for (i in 0..3) {
@@ -305,29 +340,44 @@ fun CropEditorScreen(
                     val anchorPos = down.position
                     val pA0 = startList[bestEdge]
                     val pB0 = startList[(bestEdge + 1) % 4]
+                    isSnapped = false
                     down.consume()
                     drag(down.id) { change ->
                       change.consume()
                       val dxNorm = (change.position.x - anchorPos.x) / w
                       val dyNorm = (change.position.y - anchorPos.y) / h
-                      val updated = currentQuad.asList().toMutableList()
-                      updated[bestEdge] = NormPoint(
+                      val rawA = NormPoint(
                         (pA0.x + dxNorm).coerceIn(0.004f, 0.996f),
                         (pA0.y + dyNorm).coerceIn(0.004f, 0.996f),
                       )
-                      updated[(bestEdge + 1) % 4] = NormPoint(
+                      val rawB = NormPoint(
                         (pB0.x + dxNorm).coerceIn(0.004f, 0.996f),
                         (pB0.y + dyNorm).coerceIn(0.004f, 0.996f),
                       )
+                      val map = currentSnapMap
+                      val (finalA, finalB, didSnap) = if (currentMagnet && map != null) {
+                        map.snapEdge(rawA, rawB, searchNorm = 0.030f)
+                      } else {
+                        Triple(rawA, rawB, false)
+                      }
+                      isSnapped = didSnap
+                      val updated = currentQuad.asList().toMutableList()
+                      updated[bestEdge] = finalA
+                      updated[(bestEdge + 1) % 4] = finalB
                       quad = DocumentQuad.fromList(updated)
                     }
+                    isSnapped = false
                   }
                 }
               }
             },
         ) {
           val pts = quad.asList().map { Offset(left + it.x * dw, top + it.y * dh) }
-          val strokeColor = if (isValid) OrangePrimary else Color(0xFFFF5252)
+          val strokeColor = when {
+            !isValid -> Color(0xFFFF5252)
+            isSnapped -> snapGreen
+            else -> OrangePrimary
+          }
 
           // Dim exterior outside polygon
           val outer = Path().apply {
@@ -341,7 +391,7 @@ fun CropEditorScreen(
           }
           drawPath(outer, color = Color.Black.copy(alpha = 0.44f))
 
-          // Bold vivid orange quad border
+          // Bold vivid quad border (turns emerald green when magnetically snapped to real border!)
           val poly = Path().apply {
             moveTo(pts[0].x, pts[0].y)
             for (i in 1..3) lineTo(pts[i].x, pts[i].y)
@@ -349,16 +399,17 @@ fun CropEditorScreen(
           }
           drawPath(poly, color = strokeColor, style = Stroke(width = 3.5.dp.toPx()))
 
-          // Translucent orange circle corner dots + crisp inner dot
+          // Translucent circle corner dots + crisp inner dot
           pts.forEachIndexed { idx, p ->
             val active = idx == draggingIndex
+            val dotColor = if (active && isSnapped) snapGreen else strokeColor
             drawCircle(
-              color = strokeColor.copy(alpha = if (active) 0.55f else 0.30f),
+              color = dotColor.copy(alpha = if (active) 0.55f else 0.30f),
               radius = (if (active) 22.dp else 17.dp).toPx(),
               center = p,
             )
             drawCircle(
-              color = strokeColor,
+              color = dotColor,
               radius = (if (active) 22.dp else 17.dp).toPx(),
               center = p,
               style = Stroke(width = 3.dp.toPx()),
@@ -412,19 +463,27 @@ fun CropEditorScreen(
 
     // Helper caption
     Text(
-      text = if (isValid) helperHint else "Corners cannot cross — drag dots outward",
+      text = when {
+        !isValid -> "Corners cannot cross — drag dots outward"
+        isSnapped -> "Locked to border edge"
+        else -> helperHint
+      },
       style = MaterialTheme.typography.bodySmall,
-      color = if (isValid) Color.White.copy(alpha = 0.78f) else Color(0xFFFF6B6B),
+      color = when {
+        !isValid -> Color(0xFFFF6B6B)
+        isSnapped -> Color(0xFF22C55E)
+        else -> Color.White.copy(alpha = 0.78f)
+      },
       modifier = Modifier
         .align(Alignment.CenterHorizontally)
         .padding(horizontal = 16.dp, vertical = 8.dp),
     )
 
-    // 4 Quick Crop Action Row: Auto | Full image | Rotate left | Rotate right
+    // 5 Quick Crop Action Row: Auto | Magnet | Full | Rotate left | Rotate right
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 10.dp),
+        .padding(horizontal = 8.dp, vertical = 10.dp),
       horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
       EditorActionItem(
@@ -437,8 +496,21 @@ fun CropEditorScreen(
         if (!isDetecting) runAutoDetect(bmp)
       }
       EditorActionItem(
+        icon = Icons.Rounded.MyLocation,
+        label = "Magnet",
+        tint = if (magneticSnapEnabled) OrangePrimary else Color.White.copy(alpha = 0.55f),
+        testTag = "crop_magnet_toggle",
+      ) {
+        magneticSnapEnabled = !magneticSnapEnabled
+        helperHint = if (magneticSnapEnabled) {
+          "Edge magnet ON — dots snap near borders"
+        } else {
+          "Edge magnet OFF — free manual placement"
+        }
+      }
+      EditorActionItem(
         icon = Icons.Rounded.Fullscreen,
-        label = "Full image",
+        label = "Full",
         tint = Color.White,
         testTag = "crop_reset_button",
       ) {
@@ -450,13 +522,13 @@ fun CropEditorScreen(
       }
       EditorActionItem(
         icon = Icons.AutoMirrored.Rounded.RotateLeft,
-        label = "Rotate left",
+        label = "Left",
         tint = Color.White,
         testTag = "crop_rotate_left",
       ) { rotateBitmapLocal(-90f) }
       EditorActionItem(
         icon = Icons.AutoMirrored.Rounded.RotateRight,
-        label = "Rotate right",
+        label = "Right",
         tint = Color.White,
         testTag = "crop_rotate_right",
       ) { rotateBitmapLocal(90f) }

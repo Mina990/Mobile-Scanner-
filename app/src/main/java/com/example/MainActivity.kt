@@ -111,6 +111,8 @@ private object Routes {
   const val CAMERA = "camera/{target}"
   const val CROP = "crop/{pageId}"
   const val ID_CROP = "id_crop/{side}"
+  const val ID_CAM = "id_cam/{cardId}/{side}"
+  const val ID_SLOT_CROP = "id_slot_crop/{cardId}/{side}"
   const val ENHANCE = "enhance/{pageId}"
   const val DETAIL = "detail/{docId}"
   const val PRINT = "print/{docId}"
@@ -120,6 +122,8 @@ private object Routes {
   fun camera(target: String) = "camera/$target"
   fun crop(pageId: String) = "crop/$pageId"
   fun idCrop(side: String) = "id_crop/$side"
+  fun idCam(cardId: String, side: String) = "id_cam/$cardId/$side"
+  fun idSlotCrop(cardId: String, side: String) = "id_slot_crop/$cardId/$side"
   fun enhance(pageId: String) = "enhance/$pageId"
   fun detail(docId: String) = "detail/$docId"
   fun print(docId: String) = "print/$docId"
@@ -163,15 +167,26 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
   val docCount by viewModel.documentCount.collectAsStateWithLifecycle()
   val totalPages by viewModel.totalPageCount.collectAsStateWithLifecycle()
   val activeIdSession by viewModel.activeIdSession.collectAsStateWithLifecycle()
+  val idSessionExported by viewModel.idSessionExported.collectAsStateWithLifecycle()
+  val idPaperSize by viewModel.idPaperSize.collectAsStateWithLifecycle()
+  val idIsLandscape by viewModel.idIsLandscape.collectAsStateWithLifecycle()
+  val idArrangement by viewModel.idArrangement.collectAsStateWithLifecycle()
+  val idVerticalAlign by viewModel.idVerticalAlign.collectAsStateWithLifecycle()
+  val idCards by viewModel.idCards.collectAsStateWithLifecycle()
+  val idCardMode by viewModel.idCardMode.collectAsStateWithLifecycle()
+  val idRepeatCount by viewModel.idRepeatCount.collectAsStateWithLifecycle()
+  val idFilter by viewModel.idFilter.collectAsStateWithLifecycle()
+  val idPaperColor by viewModel.idPaperColor.collectAsStateWithLifecycle()
   val recentJobs by viewModel.recentJobs.collectAsStateWithLifecycle()
   val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
+  val auditReport by viewModel.auditReport.collectAsStateWithLifecycle()
   val autoDetect by viewModel.autoDetectEnabled.collectAsStateWithLifecycle()
   val darkTheme by viewModel.darkThemeEnabled.collectAsStateWithLifecycle()
   val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
   val busyLabel by viewModel.busyLabel.collectAsStateWithLifecycle()
 
   var inspectionDialogData by remember { mutableStateOf<PdfInspection?>(null) }
-  var pendingIdImportSide by remember { mutableStateOf<Boolean?>(null) }
+  var pendingIdImportSlot by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
   LaunchedEffect(Unit) {
     viewModel.events.collect { event ->
@@ -192,17 +207,18 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
   val importIdFaceLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri: Uri? ->
-    val isFront = pendingIdImportSide
-    pendingIdImportSide = null
-    if (uri != null && isFront != null) {
+    val targetSlot = pendingIdImportSlot
+    pendingIdImportSlot = null
+    if (uri != null && targetSlot != null) {
+      val (cardId, isFront) = targetSlot
       scope.launch {
         val temp = withContext(Dispatchers.IO) {
           val f = viewModel.repository.storage.createTempJobFile("id_import", "jpg")
           viewModel.repository.storage.copyUriToFile(uri, f)
           f
         }
-        viewModel.stageIdCardOriginal(isFront = isFront, imageFile = temp) {
-          navController.navigate(Routes.idCrop(if (isFront) "front" else "back"))
+        viewModel.stageIdCardSlotOriginal(cardId = cardId, isFront = isFront, imageFile = temp) {
+          navController.navigate(Routes.idSlotCrop(cardId, if (isFront) "front" else "back"))
         }
       }
     }
@@ -243,6 +259,11 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
       launchSingleTop = true
       restoreState = true
     }
+  }
+
+  fun openIdCardStudio() {
+    viewModel.beginFreshIdCardSession()
+    navController.navigate(Routes.ID_CARD)
   }
 
   val navBackStack by navController.currentBackStackEntryAsState()
@@ -296,7 +317,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                     importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
                   onOpenPdfClick = { importPdfLauncher.launch(arrayOf("application/pdf")) },
-                  onIdCardClick = { navController.navigate(Routes.ID_CARD) },
+                  onIdCardClick = { openIdCardStudio() },
                   onImageToTextClick = {
                     val first = documents.firstOrNull()
                     if (first != null) navController.navigate(Routes.ocr(first.id))
@@ -327,7 +348,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                     importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
                   onImportPdfClick = { importPdfLauncher.launch(arrayOf("application/pdf")) },
-                  onIdCardClick = { navController.navigate(Routes.ID_CARD) },
+                  onIdCardClick = { openIdCardStudio() },
                   onDocumentClick = { docId -> navController.navigate(Routes.detail(docId)) },
                   onToggleFavorite = viewModel::toggleFavorite,
                   onDeleteDocument = { viewModel.deleteDocument(it) },
@@ -365,11 +386,13 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                     }
                   },
                   onOpenPrintDoc = { docId -> navController.navigate(Routes.print(docId)) },
-                  onOpenIdCard = { navController.navigate(Routes.ID_CARD) },
+                  onOpenIdCard = { openIdCardStudio() },
                   onOpenQrReader = { navController.navigate(Routes.QR) },
                   onImportImages = {
                     importImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
+                  onUnlockPdf = { docId, pwd -> viewModel.decryptDocumentPdf(docId, pwd) },
+                  onCalibrationSheet = { viewModel.exportCalibrationSheet(context, print = true) },
                   modifier = Modifier.widthIn(max = 760.dp),
                 )
               }
@@ -381,6 +404,10 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 recentJobs = recentJobs,
                 darkThemeEnabled = darkTheme,
                 autoDetectEnabled = autoDetect,
+                auditReport = auditReport,
+                onRunAudit = viewModel::runOfflineSecurityAudit,
+                onExportAuditReport = viewModel::exportAuditReport,
+                onPrintCalibrationSheet = { viewModel.exportCalibrationSheet(context, print = true) },
                 onToggleDarkTheme = viewModel::setDarkTheme,
                 onToggleAutoDetect = viewModel::setAutoDetect,
                 onCleanTempCache = viewModel::clearTempCaches,
@@ -389,26 +416,64 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
             }
 
             composable(Routes.ID_CARD) {
+              val hasAnyIdMedia = idCards.any { it.hasAnyMedia }
+              val hasUnsavedIdProgress = hasAnyIdMedia && !idSessionExported
               Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars), contentAlignment = Alignment.TopCenter) {
                 IdCardStudioScreen(
                   session = activeIdSession,
-                  onCaptureFront = { navController.navigate(Routes.camera("id_front")) },
-                  onCaptureBack = { navController.navigate(Routes.camera("id_back")) },
-                  onImportFront = {
-                    pendingIdImportSide = true
+                  cards = idCards,
+                  cardMode = idCardMode,
+                  repeatCount = idRepeatCount,
+                  paperSize = idPaperSize,
+                  isLandscape = idIsLandscape,
+                  arrangement = idArrangement,
+                  verticalAlign = idVerticalAlign,
+                  selectedFilter = idFilter,
+                  paperColor = idPaperColor,
+                  onCardModeChange = viewModel::setIdCardMode,
+                  onRepeatCountChange = viewModel::setIdRepeatCount,
+                  onPaperSizeChange = viewModel::setIdPaperSize,
+                  onOrientationChange = viewModel::setIdOrientation,
+                  onArrangementChange = viewModel::setIdArrangement,
+                  onVerticalAlignChange = viewModel::setIdVerticalAlign,
+                  onFilterChange = viewModel::setIdFilter,
+                  onPaperColorChange = viewModel::setIdPaperColor,
+                  onAddCard = viewModel::addIdCard,
+                  onRemoveCard = viewModel::removeIdCard,
+                  onToggleIncludeBack = viewModel::toggleIdCardIncludeBack,
+                  onCaptureSlot = { cardId, isFront ->
+                    navController.navigate(Routes.idCam(cardId, if (isFront) "front" else "back"))
+                  },
+                  onImportSlot = { cardId, isFront ->
+                    pendingIdImportSlot = cardId to isFront
                     importIdFaceLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                   },
-                  onImportBack = {
-                    pendingIdImportSide = false
-                    importIdFaceLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                  onAdjustSlot = { cardId, isFront ->
+                    navController.navigate(Routes.idSlotCrop(cardId, if (isFront) "front" else "back"))
                   },
-                  onAdjustFront = { navController.navigate(Routes.idCrop("front")) },
-                  onAdjustBack = { navController.navigate(Routes.idCrop("back")) },
+                  onLockedTap = viewModel::notifyIdMessage,
+                  hasUnsavedProgress = hasUnsavedIdProgress,
                   onUpdateSettings = viewModel::updateIdCardSettings,
                   onNewSession = viewModel::startNewIdCardSession,
                   onSavePdf = { viewModel.exportIdCardPdf(context, share = false, print = false) },
                   onSharePdf = { viewModel.exportIdCardPdf(context, share = true, print = false) },
                   onPrintPdf = { viewModel.exportIdCardPdf(context, share = false, print = true) },
+                  onBack = {
+                    if (hasAnyIdMedia && idSessionExported) {
+                      viewModel.startNewIdCardSession()
+                    }
+                    navController.popBackStack()
+                  },
+                  onSaveAndExit = {
+                    viewModel.saveIdCardPdfAndExit {
+                      navController.popBackStack()
+                    }
+                  },
+                  onDiscardAndExit = {
+                    viewModel.discardIdCardAndExit {
+                      navController.popBackStack()
+                    }
+                  },
                   modifier = Modifier.widthIn(max = 760.dp),
                 )
               }
@@ -511,6 +576,87 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onRetake = {
                   navController.navigate(Routes.camera(if (isFront) "id_front" else "id_back")) {
                     popUpTo(Routes.idCrop(side)) { inclusive = true }
+                  }
+                },
+                onDelete = { navController.popBackStack() },
+                onBack = { navController.popBackStack() },
+              )
+            }
+
+            composable(
+              route = Routes.ID_CAM,
+              arguments = listOf(
+                navArgument("cardId") { type = NavType.StringType },
+                navArgument("side") { type = NavType.StringType },
+              ),
+            ) { entry ->
+              val cardId = entry.arguments?.getString("cardId") ?: return@composable
+              val side = entry.arguments?.getString("side") ?: "front"
+              val isFront = side == "front"
+              val cardLabel = idCards.firstOrNull { it.id == cardId }?.label ?: "ID Card"
+              ScanCameraScreen(
+                modeLabel = "$cardLabel • ${if (isFront) "Front Side" else "Back Side"}",
+                detectionMode = com.example.engine.scan.DocumentEdgeDetector.DetectionMode.ID_CARD,
+                autoDetectEnabled = autoDetect,
+                onToggleAutoDetect = viewModel::setAutoDetect,
+                onCaptured = { file, _ ->
+                  viewModel.stageIdCardSlotOriginal(cardId = cardId, isFront = isFront, imageFile = file) {
+                    navController.navigate(Routes.idSlotCrop(cardId, side)) {
+                      popUpTo(Routes.idCam(cardId, side)) { inclusive = true }
+                    }
+                  }
+                },
+                onImportFallback = { uris ->
+                  val uri = uris.firstOrNull()
+                  if (uri != null) {
+                    scope.launch {
+                      val temp = withContext(Dispatchers.IO) {
+                        val f = viewModel.repository.storage.createTempJobFile("id_import", "jpg")
+                        viewModel.repository.storage.copyUriToFile(uri, f)
+                        f
+                      }
+                      viewModel.stageIdCardSlotOriginal(cardId = cardId, isFront = isFront, imageFile = temp) {
+                        navController.navigate(Routes.idSlotCrop(cardId, side)) {
+                          popUpTo(Routes.idCam(cardId, side)) { inclusive = true }
+                        }
+                      }
+                    }
+                  }
+                },
+                onBack = { navController.popBackStack() },
+              )
+            }
+
+            composable(
+              route = Routes.ID_SLOT_CROP,
+              arguments = listOf(
+                navArgument("cardId") { type = NavType.StringType },
+                navArgument("side") { type = NavType.StringType },
+              ),
+            ) { entry ->
+              val cardId = entry.arguments?.getString("cardId") ?: return@composable
+              val side = entry.arguments?.getString("side") ?: "front"
+              val isFront = side == "front"
+              val cardLabel = idCards.firstOrNull { it.id == cardId }?.label ?: "ID Card"
+              CropEditorScreen(
+                pageId = "${cardId}_$side",
+                title = "Crop $cardLabel • ${if (isFront) "Front" else "Back"}",
+                pageIndexLabel = "ISO/IEC 7810 ID-1 (85.60 × 53.98 mm)",
+                detectionMode = com.example.engine.scan.DocumentEdgeDetector.DetectionMode.ID_CARD,
+                loadSource = { viewModel.loadIdCardSlotCropSource(cardId, isFront) },
+                onApply = { quad, rotDeg ->
+                  viewModel.saveIdCardSlotFace(
+                    cardId = cardId,
+                    isFront = isFront,
+                    quad = quad,
+                    rotationDegrees = rotDeg,
+                  ) {
+                    navController.popBackStack()
+                  }
+                },
+                onRetake = {
+                  navController.navigate(Routes.idCam(cardId, side)) {
+                    popUpTo(Routes.idSlotCrop(cardId, side)) { inclusive = true }
                   }
                 },
                 onDelete = { navController.popBackStack() },
@@ -626,6 +772,9 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 onPrintNow = { opts ->
                   viewModel.exportDocumentPdf(context, docId, options = opts, print = true)
                 },
+                onPrintCalibrationSheet = { size ->
+                  viewModel.exportCalibrationSheet(context, pageSize = size, print = true)
+                },
                 onBack = { navController.popBackStack() },
               )
             }
@@ -668,6 +817,7 @@ private fun ClearScanRoot(viewModel: MainViewModel) {
                 pages = pages,
                 onSaveTranscript = viewModel::saveTranscript,
                 onExportFormat = { fmt -> viewModel.exportTranscript(docId, fmt, share = true) },
+                onExtractPdfText = { onDone -> viewModel.extractEmbeddedPdfText(docId, onDone) },
                 onBack = { navController.popBackStack() },
               )
             }

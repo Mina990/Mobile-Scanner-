@@ -100,12 +100,15 @@ fun DocumentDetailScreen(
 
   var showRenameDialog by remember { mutableStateOf(false) }
   var showMenu by remember { mutableStateOf(false) }
-  var sheetLayoutMode by remember { mutableStateOf("ONE_SHEET") } // ONE_SHEET or OWN_PAGE
+  var selectedPageIdx by remember { mutableStateOf(0) }
+  var pageToDeleteId by remember { mutableStateOf<String?>(null) }
+  val safeSelectedIdx = selectedPageIdx.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+  val activePage = pages.getOrNull(safeSelectedIdx)
 
-  // Save & Share panel state (matching Screenshot 5!)
+  // Save & Share panel state
   var exportTab by remember { mutableStateOf("PDF") } // PDF | Images | Word
   var sizeTier by remember { mutableStateOf("Original") } // Original | Medium | Small
-  var searchablePdf by remember { mutableStateOf(false) }
+  var searchablePdf by remember { mutableStateOf(true) }
   var lockWithPassword by remember { mutableStateOf(false) }
   var showPasswordDialog by remember { mutableStateOf(false) }
   var pdfPassword by remember { mutableStateOf("") }
@@ -156,7 +159,7 @@ fun DocumentDetailScreen(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
           )
-          IconButton(onClick = { showRenameDialog = true }, modifier = Modifier.size(36.dp)) {
+          IconButton(onClick = { showRenameDialog = true }, modifier = Modifier.testTag("detail_rename_button")) {
             Icon(Icons.Outlined.Edit, contentDescription = "Rename", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
           }
         }
@@ -171,64 +174,101 @@ fun DocumentDetailScreen(
           Icon(Icons.Rounded.MoreVert, contentDescription = "More options", tint = Color.White)
         }
         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-          pages.firstOrNull()?.let { first ->
-            DropdownMenuItem(text = { Text("Annotate / Sign page 1") }, onClick = { showMenu = false; onAnnotatePage(first.id) })
-            DropdownMenuItem(text = { Text("Crop page 1") }, onClick = { showMenu = false; onCropPage(first.id) })
-            DropdownMenuItem(text = { Text("Enhance page 1") }, onClick = { showMenu = false; onEnhancePage(first.id) })
-            DropdownMenuItem(text = { Text("Rotate page 1") }, onClick = { showMenu = false; onRotatePage(first.id) })
+          activePage?.let { p ->
+            val num = safeSelectedIdx + 1
+            DropdownMenuItem(text = { Text("Annotate / Sign page $num") }, onClick = { showMenu = false; onAnnotatePage(p.id) })
+            DropdownMenuItem(text = { Text("Crop page $num") }, onClick = { showMenu = false; onCropPage(p.id) })
+            DropdownMenuItem(text = { Text("Enhance page $num") }, onClick = { showMenu = false; onEnhancePage(p.id) })
+            DropdownMenuItem(text = { Text("Rotate page $num") }, onClick = { showMenu = false; onRotatePage(p.id) })
           }
-          DropdownMenuItem(text = { Text("Transcript / OCR") }, onClick = { showMenu = false; onOcrExport() })
+          DropdownMenuItem(text = { Text("Transcript / Extract Text") }, onClick = { showMenu = false; onOcrExport() })
           DropdownMenuItem(text = { Text("Inspect PDF structure") }, onClick = { showMenu = false; onInspectPdf() })
         }
       }
     }
 
-    // Two Pill Layout Mode Switches matching Screenshot 5
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 6.dp),
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    // Active Page Quick Actions Bar (Crop, Filter, Sign, Rotate, Reorder, Delete)
+    if (activePage != null) {
       Surface(
-        onClick = { sheetLayoutMode = "ONE_SHEET" },
-        shape = RoundedCornerShape(999.dp),
-        color = if (sheetLayoutMode == "ONE_SHEET") Color(0xFFD6DAE0) else ObsidianSurface,
-        modifier = Modifier.weight(1f).height(40.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianSurface,
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 4.dp),
       ) {
-        Box(contentAlignment = Alignment.Center) {
-          Text(
-            "Both sides on one sheet",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (sheetLayoutMode == "ONE_SHEET") Color(0xFF141B24) else Color.White,
-            maxLines = 1,
-          )
+        LazyRow(
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          item {
+            PageToolPill("Crop", tag = "detail_action_crop") { onCropPage(activePage.id) }
+          }
+          item {
+            PageToolPill("Filter", tag = "detail_action_enhance") { onEnhancePage(activePage.id) }
+          }
+          item {
+            PageToolPill("Sign", tag = "detail_action_annotate") { onAnnotatePage(activePage.id) }
+          }
+          item {
+            PageToolPill("Rotate", tag = "detail_action_rotate") { onRotatePage(activePage.id) }
+          }
+          if (pages.size > 1) {
+            item {
+              PageToolPill("← Move", enabled = safeSelectedIdx > 0, tag = "detail_action_move_left") {
+                onMovePage(activePage.id, -1)
+                selectedPageIdx = (safeSelectedIdx - 1).coerceAtLeast(0)
+              }
+            }
+            item {
+              PageToolPill("Move →", enabled = safeSelectedIdx < pages.lastIndex, tag = "detail_action_move_right") {
+                onMovePage(activePage.id, 1)
+                selectedPageIdx = (safeSelectedIdx + 1).coerceAtMost(pages.lastIndex)
+              }
+            }
+            item {
+              PageToolPill("Delete", isDanger = true, tag = "detail_action_delete") {
+                pageToDeleteId = activePage.id
+              }
+            }
+          }
         }
       }
+    } else {
       Surface(
-        onClick = { sheetLayoutMode = "OWN_PAGE" },
-        shape = RoundedCornerShape(999.dp),
-        color = if (sheetLayoutMode == "OWN_PAGE") Color(0xFFD6DAE0) else ObsidianSurface,
-        modifier = Modifier.weight(1f).height(40.dp),
+        onClick = onOcrExport,
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianSurface,
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 4.dp)
+          .testTag("detail_extract_pdf_text"),
       ) {
-        Box(contentAlignment = Alignment.Center) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(Icons.Outlined.Description, contentDescription = null, tint = OrangePrimary)
           Text(
-            "Each side on its own page",
+            "Imported PDF — tap to extract embedded text or export",
             style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (sheetLayoutMode == "OWN_PAGE") Color(0xFF141B24) else Color.White,
-            maxLines = 1,
+            color = Color.White,
+            modifier = Modifier.weight(1f),
           )
         }
       }
     }
 
     Text(
-      text = "Tap a page to edit & enhance",
+      text = if (activePage != null) {
+        "Page ${safeSelectedIdx + 1} selected • Tap to select, double-action above"
+      } else {
+        "PDF imported offline • Add scanned pages or share below"
+      },
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 8.dp),
+      modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 6.dp),
     )
 
     // Horizontal numbered page thumbnails + "+ Page" tile
@@ -239,12 +279,18 @@ fun DocumentDetailScreen(
     ) {
       itemsIndexed(pages, key = { _, p -> p.id }) { index, page ->
         val srcPath = page.processedPath?.takeIf { File(it).exists() } ?: page.originalPath
+        val isSelected = index == safeSelectedIdx
         Box(
           modifier = Modifier
             .size(width = 122.dp, height = 164.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White)
-            .clickable { onCropPage(page.id) }
+            .border(
+              width = if (isSelected) 2.5.dp else 0.dp,
+              color = if (isSelected) OrangePrimary else Color.Transparent,
+              shape = RoundedCornerShape(14.dp),
+            )
+            .clickable { selectedPageIdx = index }
             .testTag("detail_page_thumb_$index"),
         ) {
           LocalBitmapThumbnail(
@@ -262,7 +308,7 @@ fun DocumentDetailScreen(
               .padding(bottom = 6.dp)
               .size(26.dp)
               .clip(CircleShape)
-              .background(Color(0xFF283240)),
+              .background(if (isSelected) OrangePrimary else Color(0xFF283240)),
             contentAlignment = Alignment.Center,
           ) {
             Text(
@@ -430,7 +476,10 @@ fun DocumentDetailScreen(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          val exportOpts = PrecisionPdfWriter.PdfExportOptions(jpegQuality = selectedQuality)
+          val exportOpts = PrecisionPdfWriter.PdfExportOptions(
+            jpegQuality = selectedQuality,
+            includeSearchableText = searchablePdf,
+          )
           val activePwd = if (lockWithPassword && pdfPassword.length >= 4) pdfPassword else null
 
           SheetActionButton(
@@ -534,6 +583,67 @@ fun DocumentDetailScreen(
         TextButton(onClick = { lockWithPassword = false; showPasswordDialog = false }) { Text("Cancel") }
       },
     )
+  }
+
+  pageToDeleteId?.let { targetId ->
+    AlertDialog(
+      onDismissRequest = { pageToDeleteId = null },
+      title = { Text("Delete page?") },
+      text = { Text("Removes page ${safeSelectedIdx + 1} from this document. Other pages remain unchanged.") },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            onDeletePage(targetId)
+            selectedPageIdx = (safeSelectedIdx - 1).coerceAtLeast(0)
+            pageToDeleteId = null
+          },
+          modifier = Modifier.testTag("detail_confirm_delete_page"),
+        ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+      },
+      dismissButton = {
+        TextButton(onClick = { pageToDeleteId = null }) { Text("Cancel") }
+      },
+    )
+  }
+}
+
+@Composable
+private fun PageToolPill(
+  label: String,
+  enabled: Boolean = true,
+  isDanger: Boolean = false,
+  tag: String,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    enabled = enabled,
+    shape = RoundedCornerShape(10.dp),
+    color = when {
+      !enabled -> ObsidianElevated.copy(alpha = 0.45f)
+      isDanger -> Color(0xFF4A1F1F)
+      else -> ObsidianElevated
+    },
+    modifier = Modifier
+      .height(40.dp)
+      .testTag(tag),
+  ) {
+    Box(
+      contentAlignment = Alignment.Center,
+      modifier = Modifier.padding(horizontal = 12.dp),
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = when {
+          !enabled -> Color.White.copy(alpha = 0.35f)
+          isDanger -> Color(0xFFFF8A8A)
+          else -> Color.White
+        },
+        maxLines = 1,
+      )
+    }
   }
 }
 
